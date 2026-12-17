@@ -57,7 +57,8 @@ sequenceDiagram
     participant L as DeepSeek
     participant T as 工具
 
-    FE->>API: POST {question, thread_id}
+    FE->>API: POST {question, thread_id?}
+    API->>G: get_state(config) 记录已有消息 ID
     API->>G: agent.invoke({messages:[user question]}, config)
     G->>L: SystemMessage + 历史消息 + 本轮问题
     L-->>G: AIMessage(tool_calls=[query_sql])
@@ -65,15 +66,22 @@ sequenceDiagram
     T-->>G: ToolMessage(查询结果文本)
     G->>L: 再次推理（带上工具结果）
     L-->>G: AIMessage(最终中文结论，无 tool_calls)
-    G-->>API: result["messages"]
-    API->>API: 从消息中提取 answer / steps / chart
-    API-->>FE: {answer, steps, chart}
+    G-->>API: result["messages"]（含历史）
+    API->>API: 按消息 ID 挑出本轮新增消息，提取 answer / steps / chart
+    API-->>FE: {answer, steps, chart, thread_id}
 ```
 
 提取规则（`main.py`）：
-- `answer` = 最后一条消息的 `content`
-- `steps` = 遍历消息：`AIMessage.tool_calls` → `{type:"tool_call", tool, args}`；`ToolMessage`（非图表）→ `{type:"tool_result", tool, output}`（输出截断）
-- `chart` = 名称为 `create_chart` 且内容以 `{` 开头的 `ToolMessage`，解析为 `{chart_json: "..."}`
+- 调用前用 `agent.get_state(config)` 取出该会话已有消息的 ID 集合，调用后只保留 ID 不在其中的消息 —— **本轮新增消息**
+- `answer` = 本轮最后一条消息的 `content`（必须是不带 `tool_calls` 的 `AIMessage`，否则返回 500）
+- `steps` = 遍历本轮消息：`AIMessage.tool_calls` → `{type:"tool_call", tool, args}`；非图表的 `ToolMessage` → `{type:"tool_result", tool, output}`（输出截断 500 字）
+- `chart` = 名称为 `create_chart` 且内容以 `{` 开头的 `ToolMessage`，解析为 `{chart_json: "..."}`；一轮多张图时保留最后一张
+
+其他保护：
+- `thread_id` 缺省时后端生成 `web-<uuid>` 并在响应中回传，前端后续追问沿用该值
+- 同一 `thread_id` 的请求用进程内 `threading.Lock` 串行执行，避免交错写同一会话状态
+- `config["recursion_limit"] = MAX_STEPS`（15）；超限抛 `GraphRecursionError`，接口转成中文 500 提示
+- 模型异常、工具异常统一由 `try/except` 转成 `HTTPException(500)`
 
 ## 4. 三个工具的执行过程
 
@@ -81,24 +89,32 @@ sequenceDiagram
 
 ```
 sql 字符串
-  → 语句检查（只放行查询语句）
-  → sqlite3.connect("file:.../ecommerce.db?mode=ro", uri=True)   # 只读连接
-  → pd.read_sql_query(sql, conn)
-  → df.to_string(index=False) 文本返回给 LLM
-  → 异常时返回 "SQL 执行失败：..." 让模型自我修正
+  → sqlite3.connect("file:.../ecommerce.db?mode=ro", uri=True)   # 第 1 层：只读连接
+  → conn.set_authorizer(白名单)                                  # 第 2 层：只放行 SELECT/READ/FUNCTION/RECURSIVE
+  → pd.read_sql_query(sql, conn)                                 # 第 3 层：驱动一次只执行一条语句
+  → 最多展示 100 行 → df.to_string(index=False) → 超过 4000 字符截断
+  → 被白名单拒绝 → "只允许执行查询语句（SELECT / WITH），已拒绝该操作。"
+  → 其他异常   → "SQL 执行失败：<原因>"（回传给 LLM 让它自我修正）
 ```
 `uri=True` 不可省略，否则 SQLite 会把 `file:...?mode=ro` 当成普通文件名。
+
+三层里没有任何一层依赖「字符串前缀判断」，因此 `WITH x AS (SELECT 1) DELETE FROM orders`
+这类绕过前缀的语句同样会被拒绝。
 
 ### run_pandas_code
 
 ```
 code 字符串
-  → namespace = {pd, np, df}          # df 由 _load_orders_df() 从 orders 表读入
-  → 捕获 print 输出
-  → 判断最后一行是否为「表达式」：是则 exec 前面的语句 + eval 最后一行；否则整体 exec
-  → 返回 "print 输出：...\n\n结果：..."
+  → ast.parse(code)                       # 语法错误直接返回中文提示
+  → namespace = {pd, np, df, print}       # df 由 _load_orders_df() 从 orders 表读入
+  → 若最后一条语句是 ast.Expr：exec 前面的语句 + eval 最后一行 → 得到 result
+    否则：整体 exec，result 为 None
+  → 返回 "print 输出：...\n\n结果：..."（超过 4000 字符截断）
 ```
-`df` 每次调用都重新从数据库加载（1000 行）。
+- `print` 是**注入到本次命名空间**的函数，写入内存缓冲；**不修改全局 `sys.stdout`**，
+  因此并发请求之间不会串台，也不会破坏服务自身的日志输出。
+- 「最后一行是不是表达式」用 AST 判断，而不是字符串规则（`"=" not in line` 之类），
+  所以 `df[df.quantity >= 3]`、多行表达式、结尾是 `for` 循环的代码都能正确执行。
 
 ### create_chart
 
@@ -106,8 +122,9 @@ code 字符串
 code 字符串
   → namespace = {pd, np, df, px, go}
   → exec(code)
-  → 取出 namespace["fig"]（没有则返回中文提示）
-  → fig.to_json() → {"chart_json": "<Figure JSON 字符串>"}
+  → 取出 namespace["fig"]：没有 → 中文提示；不是 Figure → 中文提示
+  → fig.to_json() → json.loads(parse_constant=None) 把 NaN/Infinity 转成 null
+  → json.dumps(allow_nan=False) → {"chart_json": "<Figure JSON 字符串>"}
 ```
 前端拿到后 `JSON.parse(chart_json)` 再交给 `Plotly.newPlot`。
 
@@ -121,8 +138,9 @@ flowchart TD
     D --> E[不同 thread_id 互相不可见]
 ```
 
-- `thread_id` 由调用方传入；`/chat` 的默认值为 `"default"`，`run()` 的默认值也是 `"default"`。
+- `thread_id` 由调用方传入；`/chat` 不传时由后端生成并在响应中回传，`agent.run()` 的默认值仍是 `"default"`（命令行单轮使用）。
 - 记忆只在进程内存中，服务重启即丢失。
+- 同一 `thread_id` 的并发请求在 `/chat` 里用进程内锁串行执行。
 
 ## 6. 数据在各模块间的流动
 
@@ -130,9 +148,10 @@ flowchart TD
 |---|---|---|---|
 | 用户问题 | 前端 | `/chat` → `agent.invoke` | 字符串 → `HumanMessage` |
 | 工具调用请求 | DeepSeek | `ToolNode` | `AIMessage.tool_calls[{name,args,id}]` |
-| SQL 结果 / 分析结果 | 工具 | `llm_node`（下一轮推理） | `ToolMessage.content` 纯文本 |
+| SQL 结果 / 分析结果 | 工具 | `llm_node`（下一轮推理） | `ToolMessage.content` 纯文本（≤4000 字符） |
 | 图表 | `create_chart` | `/chat` → 前端 | `{"chart_json": "..."}` JSON 字符串 |
-| 执行步骤 | `/chat` 遍历消息 | 前端可折叠面板 | `steps[{type,tool,args|output}]` |
+| 执行步骤 | `/chat` 遍历**本轮**消息 | 前端可折叠面板 | `steps[{type,tool,args|output}]` |
+| 会话 ID | `/chat`（生成或沿用） | 前端保存并回传 | 字符串 |
 | 会话历史 | `MemorySaver` | 下一次同 `thread_id` 的 `llm_node` | `messages` 列表 |
 
 ## 7. 前端结构
