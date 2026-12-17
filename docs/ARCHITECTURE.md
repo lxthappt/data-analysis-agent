@@ -158,9 +158,19 @@ flowchart TD
 
 ```
 frontend/src/
-  main.js      挂载 App.vue，引入 style.css
-  App.vue      聊天界面：输入框、消息列表、执行过程折叠面板、Plotly 渲染
-  style.css    全局重置
+  main.js                 挂载 App.vue，引入 style.css
+  App.vue                 页面骨架 + 对话状态（messages / threadId / loading / error）
+  api/chat.js             唯一的后端请求入口：postChat(question, threadId) + 错误信息转换
+  components/
+    MessageList.vue       消息列表 + 空状态 + 加载提示 + 自动滚到底部
+    MessageItem.vue       单条消息：用户气泡 / Agent 回答（执行过程 + 图表 + 结论）
+    ChartView.vue         解析 chart_json 并用 Plotly.newPlot 渲染，解析失败时显示提示
+    ChatInput.vue         输入框 + 发送按钮，请求中禁用
+  style.css               全局重置
 ```
+
+数据流：`App.vue` 调 `postChat` → 后端返回 `{answer, steps, chart, thread_id}` →
+`App.vue` 把 `thread_id` 存下来用于后续追问，并把结果 push 进 `messages` →
+`MessageList` / `MessageItem` 展示，`ChartView` 负责画图。
 
 前端通过 `fetch('http://localhost:8000/chat')` 调用后端；后端 CORS 只允许 `http://localhost:5173`。

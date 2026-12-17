@@ -8,10 +8,10 @@
 
 - 🧠 **双引擎自动选择** —— 简单聚合走 `query_sql`，多步计算 / 自定义逻辑走 `run_pandas_code`，由 LLM 根据问题自行判断
 - 📊 **交互式图表** —— 说「画个图」，Agent 调用 `create_chart` 生成 Plotly 图表，前端直接渲染，支持缩放、悬停
-- 🔍 **执行过程可视化** —— 每一步调用了哪个工具、传了什么参数、返回了什么，前端可折叠回看
-- 💬 **多轮对话** —— 基于 LangGraph `MemorySaver` + `thread_id` 记住同一会话的上下文，支持「刚才那个结果里……」这类追问
-- 🔒 **SQL 只读防护** —— 语句白名单 + 只读模式连接双层拦截，写操作无法执行
-- 🧪 **单元测试** —— 覆盖工具正常调用与危险语句拦截
+- 🔍 **执行过程可视化** —— 每一步调用了哪个工具、传了什么参数、返回了什么，前端可折叠回看（只显示**本轮**的步骤）
+- 💬 **多轮对话** —— 基于 LangGraph `MemorySaver` + `thread_id` 记住同一会话的上下文，支持「刚才那个结果里……」这类追问；不同会话互相隔离
+- 🔒 **SQL 只读防护** —— 只读连接 + SQLite `authorizer` 动作白名单 + 单语句执行，三层拦截，写操作无法执行
+- 🧪 **自动化测试** —— 56 个 pytest 用例，覆盖三个工具、Agent 工具循环、多轮会话和接口；Agent 层全部使用假模型，不依赖真实 API
 - ⚡ **零外部数据库** —— SQLite 文件由脚本一键生成，克隆即可跑
 
 ## 技术栈
@@ -33,7 +33,7 @@
 │  Vue3 前端    │ ──────────────────▶ │  FastAPI 后端   │
 │  localhost:  │ ◀────────────────── │  localhost:8000 │
 │  5173        │  answer/chart/steps │                 │
-└──────────────┘                     └────────┬────────┘
+└──────────────┘  + thread_id        └────────┬────────┘
                                               │ invoke
                                      ┌────────▼────────┐
                                      │  LangGraph Agent │
@@ -61,40 +61,47 @@
 
 **一次请求的流程**
 
-1. 前端把 `question` 和 `thread_id` 发给 `POST /chat`
+1. 前端把 `question` 和 `thread_id`（首次提问不传）发给 `POST /chat`
 2. LangGraph 的 `llm` 节点带着系统提示词和历史消息调用 DeepSeek
-3. 若模型决定调工具，路由到 `tools` 节点执行，结果回传给 `llm` 继续推理，循环直到不再调用工具
-4. 后端从消息流中提取最终答案、图表 JSON 和中间步骤，一次性返回
+3. 若模型决定调工具，路由到 `tools` 节点执行，结果回传给 `llm` 继续推理，循环直到不再调用工具（最多 15 步）
+4. 后端只从**本轮新增的消息**中提取最终答案、图表 JSON 和中间步骤，一次性返回，并回传实际使用的 `thread_id`
 5. 前端展示答案，可折叠查看执行过程，并用 `Plotly.newPlot` 渲染图表
+
+更详细的节点、数据流说明见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
 
 ## 项目结构
 
 ```
 .
+├── AGENTS.md                   # 给后续 Agent 的开发规范（先读这个）
 ├── backend/
-│   ├── main.py               # FastAPI 入口：/chat、/health
-│   ├── chat_cli.py           # 命令行交互脚本（非 pytest）
+│   ├── main.py                 # FastAPI 入口：/chat、/health
+│   ├── chat_cli.py             # 命令行交互脚本（非 pytest）
 │   ├── agent/
-│   │   ├── agent.py          # LangGraph 状态图组装（LLM ⇄ 工具循环）
-│   │   ├── tools.py          # 三个工具：SQL / Pandas / 图表
-│   │   └── prompts.py        # 系统提示词（表结构、工具选择规则）
+│   │   ├── agent.py            # LangGraph 状态图组装（LLM ⇄ 工具循环）
+│   │   ├── tools.py            # 三个工具：SQL / Pandas / 图表
+│   │   └── prompts.py          # 系统提示词（表结构、工具选择规则）
 │   ├── db/
-│   │   └── init_db.py        # 生成示例数据库（1000 行电商订单）
+│   │   └── init_db.py          # 生成示例数据库（1000 行电商订单）
 │   └── data/
-│       └── ecommerce.db      # 由 init_db.py 生成，不提交
+│       └── ecommerce.db        # 由 init_db.py 生成，不提交
 ├── frontend/
 │   ├── src/
-│   │   ├── App.vue           # 聊天界面 + 图表渲染
+│   │   ├── App.vue             # 页面骨架 + 对话状态
+│   │   ├── api/chat.js         # 后端请求封装与错误处理
+│   │   ├── components/         # MessageList / MessageItem / ChartView / ChatInput
 │   │   ├── main.js
 │   │   └── style.css
 │   ├── index.html
 │   ├── vite.config.js
 │   └── package.json
-├── tests/
-│   └── tests/
-│       └── test_tools.py     # 工具单元测试
-├── .env.example              # 环境变量模板
-├── requirements.txt          # Python 依赖（版本已锁定）
+├── tests/                      # pytest 用例（SQL / Pandas / 图表 / Agent / API）
+├── docs/
+│   ├── PROJECT_CONTEXT.md      # 项目真实状态、运行方式、已知问题
+│   ├── ARCHITECTURE.md         # 架构与数据流
+│   └── PROJECT_AUDIT.md        # 优化前的审查报告
+├── .env.example                # 环境变量模板
+├── requirements.txt            # Python 依赖（版本已锁定）
 └── LICENSE
 ```
 
@@ -125,7 +132,7 @@ cp .env.example .env
 DEEPSEEK_API_KEY=sk-你的key
 ```
 
-> `.env` 已被 `.gitignore` 忽略，不会进入版本库。
+> `.env` 已被 `.gitignore` 忽略，不会进入版本库。没有配置时，后端启动会直接报「未找到 DEEPSEEK_API_KEY」。
 
 ### 3. 初始化示例数据库
 
@@ -139,7 +146,7 @@ python db/init_db.py
 ### 4. 启动后端（终端 A）
 
 ```bash
-# 仍在 backend 目录下
+# 必须在 backend 目录下启动（main.py 里是 from agent.agent import agent）
 uvicorn main:app --reload --port 8000
 ```
 
@@ -158,7 +165,7 @@ npm run dev
 
 ### 6. 命令行模式（可选）
 
-不启动前端，直接在终端里对话：
+不启动前端，直接在终端里对话（单轮）：
 
 ```bash
 cd backend
@@ -205,8 +212,8 @@ python chat_cli.py
 
 | 字段 | 类型 | 必填 | 说明 |
 |------|------|------|------|
-| `question` | string | 是 | 自然语言问题 |
-| `thread_id` | string | 否 | 会话 ID，默认 `"default"`；同一 ID 共享上下文 |
+| `question` | string | 是 | 自然语言问题，1–2000 字，不能为空白 |
+| `thread_id` | string | 否 | 会话 ID。不传则由后端新建一个独立会话，并在响应中返回；同一 ID 共享上下文 |
 
 响应体：
 
@@ -217,7 +224,8 @@ python chat_cli.py
   "steps": [
     { "type": "tool_call", "tool": "query_sql", "args": { "sql": "SELECT ..." } },
     { "type": "tool_result", "tool": "query_sql", "output": "category  revenue\n..." }
-  ]
+  ],
+  "thread_id": "web-3f2a1c9d7b8e"
 }
 ```
 
@@ -225,7 +233,15 @@ python chat_cli.py
 |------|------|
 | `answer` | 最终中文结论 |
 | `chart` | 图表对象 `{ "chart_json": "<Plotly Figure JSON 字符串>" }`；无图表时为 `null` |
-| `steps` | 执行过程，`tool_call` 记录参数，`tool_result` 记录输出（截断 500 字） |
+| `steps` | **本轮**执行过程，`tool_call` 记录参数，`tool_result` 记录输出（截断 500 字） |
+| `thread_id` | 本次请求实际使用的会话 ID，前端保存它用于后续追问 |
+
+错误响应：
+
+| 状态码 | 场景 |
+|--------|------|
+| 422 | 参数不合法（缺少 `question`、问题为空白、超过 2000 字） |
+| 500 | 模型调用失败、工具执行异常、超过最大步数、模型没有给出结论；`detail` 为中文说明 |
 
 <details>
 <summary>curl 示例</summary>
@@ -248,27 +264,42 @@ curl -X POST http://localhost:8000/chat \
 
 | 措施 | 实现位置 | 说明 |
 |------|---------|------|
-| SQL 语句白名单 | [tools.py](backend/agent/tools.py) `query_sql` | 仅放行 `SELECT` / `WITH` 开头的语句，其余直接拒绝 |
-| 只读连接 | 同上 | 以 `mode=ro` URI 打开 SQLite，写操作在驱动层失败 |
-| 分析代码命名空间 | `run_pandas_code` | 只预置 `pd`、`np`、`df`，不暴露 `os` / `sys` |
+| 只读连接 | [tools.py](backend/agent/tools.py) `query_sql` | 以 `mode=ro` URI 打开 SQLite，写操作在驱动层失败 |
+| 动作白名单 | 同上 | `conn.set_authorizer` 只放行 `SELECT` / `READ` / `FUNCTION` / `RECURSIVE`，`INSERT`/`UPDATE`/`DELETE`/`DROP`/`CREATE`/`ALTER`/`ATTACH`/`PRAGMA` 全部拒绝 |
+| 单语句执行 | 同上 | 驱动一次只执行一条语句，`SELECT 1; DROP TABLE orders` 直接报错 |
+| 统一拒绝提示 | 同上 | 被安全策略拒绝时返回「只允许执行查询语句（SELECT / WITH），已拒绝该操作。」 |
+| 输出上限 | 三个工具 | 返回给 LLM 的文本最多 4000 字符，SQL 最多展示 100 行 |
+| 图表 JSON 校验 | `create_chart` | `NaN` / `Infinity` 转成 `null`，保证前端 `JSON.parse` 不会失败 |
 | 密钥隔离 | `.env` + `.gitignore` | Key 不进入代码、不进入提交 |
 | 跨域限制 | [main.py](backend/main.py) | CORS 仅允许 `http://localhost:5173` |
 
-> ⚠️ **如实说明**：`run_pandas_code` 使用 `exec` 执行模型生成的代码，命名空间里没有 `os`/`sys`，但未禁用 `__builtins__`，因此并非真正的安全沙箱，仍可通过 `__import__` 访问系统。当前定位是**降低误操作风险**，适用于本地可信环境。若要对外部署，应改为子进程 / 容器隔离执行。
+> ⚠️ **如实说明**：`run_pandas_code` 和 `create_chart` 使用 `exec` 执行模型生成的代码，命名空间里只预置 `pd` / `np` / `df` / `px` / `go`，
+> 但**没有禁用 `__builtins__`**，代码仍可通过 `__import__` 访问系统，因此**这不是安全沙箱**。
+> 当前定位是**降低误操作风险**，适用于本地可信环境。若要对外部署，必须改为子进程 / 容器隔离执行。
 
 ## 测试
 
-先确保示例数据库已生成，然后在项目根目录执行：
+在项目根目录执行：
 
 ```bash
 pytest tests/ -v
 ```
 
-覆盖内容：
+覆盖内容（56 个用例，全部使用假模型，不请求真实 DeepSeek API）：
 
-- `query_sql` 正常查询
-- `query_sql` 拦截 `DROP TABLE` 等写操作
-- `run_pandas_code` 正常执行聚合代码
+| 文件 | 覆盖 |
+|------|------|
+| `tests/test_sql.py` | 正常查询、CTE、递归 CTE、非法 SQL、6 类写操作、多语句、ATTACH/PRAGMA；并验证数据库内容未被改动 |
+| `tests/test_pandas.py` | 统计分析、DataFrame 操作、print 输出、异常、未定义变量、语法错误、输出截断、多次执行互不影响、并发输出不串台 |
+| `tests/test_chart.py` | 正常生成、JSON 在浏览器语义下合法、NaN/Infinity 处理、空数据、非法配置、缺少 `fig` |
+| `tests/test_agent.py` | 工具调用循环、工具失败回传、多轮上下文、会话隔离、步数上限 |
+| `tests/test_api.py` | 正常请求、参数校验、图表单独返回、会话 ID 生成、后端异常、多轮会话只返回本轮步骤 |
+
+前端检查：
+
+```bash
+cd frontend && npm run build     # 生产构建
+```
 
 `backend/chat_cli.py` 是手工交互脚本，不含测试用例，需按上文「命令行模式」单独运行。
 
@@ -278,20 +309,24 @@ pytest tests/ -v
 |------|---------|
 | 如何让 LLM 选对工具 | 工具 docstring 写清适用场景 + 系统提示词双重引导 |
 | Text2SQL 准确率低 | 系统提示词注入表结构与字段含义 + 执行报错回传让 LLM 自我修正 |
-| LLM 生成的 SQL 不安全 | 语句白名单 + 只读 URI 连接双层拦截 |
-| LLM 生成的 Python 代码不可控 | 预置受限命名空间，只给 `pd`/`np`/`df` |
+| LLM 生成的 SQL 不安全 | 只读连接 + `authorizer` 白名单 + 单语句执行，不依赖字符串前缀判断 |
+| LLM 生成的 Python 代码不可控 | 预置受限命名空间，只给 `pd`/`np`/`df`（不是真沙箱，见安全说明） |
+| 判断「最后一行是不是要返回的表达式」 | 用 `ast` 判断最后一条语句是否为表达式节点，兼容 `>=`、多行表达式、结尾是 `for` 循环的代码 |
+| 并发请求的 print 输出互相串台 | 不替换全局 `sys.stdout`，改为向本次执行的命名空间注入一个写入内存缓冲的 `print` |
 | 多轮对话上下文 | LangGraph `MemorySaver` 按 `thread_id` 持久化消息 |
+| 多轮会话把上一轮的步骤也返回 | 调用前记录已有消息 ID，只处理本轮新增的消息 |
 | 前端如何渲染后端生成的图表 | Plotly `fig.to_json()` 序列化 → 前端 `JSON.parse` 后 `Plotly.newPlot` |
-| 如何向用户展示 Agent 的中间步骤 | 遍历返回的消息流，把 `AIMessage.tool_calls` 与 `ToolMessage` 拆成 `steps` |
 
 ## 已知限制
 
-- **会话只存在内存中**：`MemorySaver` 重启即丢；前端每次刷新页面会生成新的 `thread_id`，历史不会保留。
+- **会话只存在内存中**：`MemorySaver` 重启即丢；前端刷新页面会丢失当前 `thread_id`，相当于新会话。
 - **数据源固定**：表名、字段、数据库路径写死在提示词和工具里，换数据集需要改代码。
-- **Pandas 执行不是真沙箱**：见上方安全说明。
+- **Pandas / 图表执行不是真沙箱**：见上方安全说明。
 - **无流式输出**：`/chat` 会等 Agent 全部跑完才返回，复杂分析需要等待。
-- **一次只渲染一张图表**：后端只保留最后一个 `create_chart` 的结果。
+- **一次只渲染一张图表**：一轮里多次调用 `create_chart` 时，后端只保留最后一张。
+- **前端不渲染 Markdown**：Agent 回答里的 `**加粗**`、表格会按纯文本显示。
 - **前后端地址硬编码**：前端请求 `http://localhost:8000`，CORS 仅允许 5173 端口。
+- **前端包体积较大**：`plotly.js-dist` 全量引入，构建产物约 4.7 MB。
 
 ## 后续计划
 
@@ -299,8 +334,8 @@ pytest tests/ -v
 - [ ] 流式输出：SSE 推送执行步骤，改善长任务体验
 - [ ] 支持上传 CSV / 接入多个数据源，自动生成 schema
 - [ ] Pandas / 图表代码改为沙箱子进程执行
+- [ ] 前端按需引入 plotly.js，减小包体积
 - [ ] Docker Compose 一键启动
-- [ ] 补充 Agent 层的集成测试
 
 ## License
 
