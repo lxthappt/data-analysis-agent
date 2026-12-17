@@ -104,7 +104,8 @@
 │   ├── ARCHITECTURE.md         # 架构与数据流
 │   ├── PROJECT_AUDIT.md        # 优化前的审查报告
 │   ├── SECOND_REVIEW.md        # 第二轮独立审查报告
-│   └── THIRD_FIX_REPORT.md     # 第三轮修复报告
+│   ├── THIRD_FIX_REPORT.md     # 第三轮修复报告
+│   └── FOURTH_REVIEW.md        # 第四轮独立审查报告
 ├── .env.example                # 环境变量模板
 ├── requirements.txt            # Python 依赖（版本已锁定）
 └── LICENSE
