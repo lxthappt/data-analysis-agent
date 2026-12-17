@@ -2,10 +2,12 @@
 import json
 import threading
 import uuid
+from contextlib import contextmanager
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from langchain_core.messages import AIMessage, ToolMessage
+from fastapi.responses import JSONResponse
+from langchain_core.messages import AIMessage, RemoveMessage, ToolMessage
 from langgraph.errors import GraphRecursionError
 from pydantic import BaseModel, Field, field_validator
 
@@ -21,18 +23,46 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+# 本项目会在子进程里执行模型生成的 Python 代码，只适合本地可信环境。
+# uvicorn 默认只监听 127.0.0.1；这里再加一道应用层限制，
+# 即使有人用 --host 0.0.0.0 启动，非本机请求也会被拒绝。
+# "testclient" 是 pytest 的 TestClient 使用的伪地址。
+_LOCAL_CLIENTS = {"127.0.0.1", "::1", "localhost", "testclient"}
+
+
+@app.middleware("http")
+async def _local_only(request: Request, call_next):
+    host = request.client.host if request.client else None
+    if host not in _LOCAL_CLIENTS:
+        return JSONResponse({"detail": "本服务只允许本机访问。"}, status_code=403)
+    return await call_next(request)
+
+
 # 工具输出给前端看的最大长度（完整内容已经给过 LLM，这里只是展示）
 STEP_OUTPUT_CHARS = 500
 
 # 同一 thread_id 的请求排队执行，避免两个请求交错写同一个会话状态。
-# 进程内简单实现即可，本项目是本地单进程服务，不需要分布式锁。
+# 用引用计数管理锁：还有请求持有或等待时绝不删除，没人用时删除，避免字典无限增长。
 _locks: dict[str, threading.Lock] = {}
+_lock_users: dict[str, int] = {}
 _locks_guard = threading.Lock()
 
 
-def _thread_lock(thread_id: str) -> threading.Lock:
+@contextmanager
+def _thread_lock(thread_id: str):
     with _locks_guard:
-        return _locks.setdefault(thread_id, threading.Lock())
+        lock = _locks.setdefault(thread_id, threading.Lock())
+        _lock_users[thread_id] = _lock_users.get(thread_id, 0) + 1
+    lock.acquire()
+    try:
+        yield
+    finally:
+        lock.release()
+        with _locks_guard:
+            _lock_users[thread_id] -= 1
+            if _lock_users[thread_id] == 0:
+                del _lock_users[thread_id]
+                del _locks[thread_id]
 
 
 class ChatRequest(BaseModel):
@@ -90,6 +120,32 @@ def _extract_turn(messages) -> tuple[list[dict], dict | None]:
     return steps, chart
 
 
+def _rollback_turn(config: dict, seen_ids: set) -> bool:
+    """把本轮新增的消息从会话里删掉，恢复到调用前的状态。
+
+    MemorySaver 没有回滚接口，但 checkpointer 支持 update_state，
+    用 RemoveMessage 就能精确删掉本轮新增的消息，之前的多轮历史不受影响。
+
+    as_node="tools" 是必须的：update_state 会执行该节点的写入器，
+    如果让 LangGraph 自己推断（多半是 "llm"），就会顺带执行条件边 should_continue，
+    在消息被删空时直接抛 IndexError。tools 节点没有条件边，回滚不会触发任何路由。
+
+    返回是否回滚成功。
+    """
+    try:
+        current = agent.get_state(config).values.get("messages", [])
+        added = [m for m in current if m.id not in seen_ids]
+        if added:
+            agent.update_state(
+                config,
+                {"messages": [RemoveMessage(id=m.id) for m in added]},
+                as_node="tools",
+            )
+        return True
+    except Exception:
+        return False
+
+
 @app.post("/chat", response_model=ChatResponse)
 def chat(req: ChatRequest):
     """核心接口：接收问题，返回答案 + 图表 + 执行过程。"""
@@ -98,29 +154,35 @@ def chat(req: ChatRequest):
     config = make_config(thread_id)
 
     with _thread_lock(thread_id):
-        try:
-            # 记录调用前已有的消息 ID：checkpointer 里存的是整个会话的历史，
-            # 之后只挑出本轮新增的消息，避免把上一轮的步骤和图表返回给前端。
-            history = agent.get_state(config).values.get("messages", [])
-            seen_ids = {m.id for m in history}
+        # 记录调用前已有的消息 ID：checkpointer 里存的是整个会话的历史，
+        # 之后只挑出本轮新增的消息，避免把上一轮的步骤和图表返回给前端。
+        history = agent.get_state(config).values.get("messages", [])
+        seen_ids = {m.id for m in history}
 
+        def fail(message: str) -> HTTPException:
+            """回滚本轮消息后再返回错误；回滚失败时明确告诉用户需要新开会话。"""
+            if not _rollback_turn(config, seen_ids):
+                message += "（会话状态未能清理，请点击「新会话」重新开始。）"
+            return HTTPException(status_code=500, detail=message)
+
+        try:
             result = agent.invoke({"messages": [("user", req.question)]}, config=config)
         except GraphRecursionError:
-            raise HTTPException(
-                status_code=500,
-                detail="分析步骤超过上限，模型可能反复调用了工具，请换一种问法再试。",
-            )
+            # 触发步数上限时，会话里会留下一条没有对应 ToolMessage 的 AIMessage(tool_calls)，
+            # 不清理的话这个 thread_id 之后的请求都会因为消息序列不完整而失败。
+            raise fail("分析步骤超过上限，模型可能反复调用了工具，请换一种问法再试。")
         except Exception as e:
-            raise HTTPException(status_code=500, detail=f"分析过程出错：{str(e)[:200]}")
+            # 模型接口报错时，本轮的提问也会残留在会话里，同样需要回滚
+            raise fail(f"分析过程出错：{str(e)[:200]}")
 
-    new_messages = [m for m in result["messages"] if m.id not in seen_ids]
-    last = new_messages[-1] if new_messages else None
-    if not isinstance(last, AIMessage) or last.tool_calls:
-        # 正常情况下本轮最后一条一定是「不带工具调用的 AIMessage」，否则说明模型没给出结论
-        raise HTTPException(status_code=500, detail="模型没有给出最终结论，请重试。")
+        new_messages = [m for m in result["messages"] if m.id not in seen_ids]
+        last = new_messages[-1] if new_messages else None
+        if not isinstance(last, AIMessage) or last.tool_calls:
+            # 正常情况下本轮最后一条一定是「不带工具调用的 AIMessage」，否则说明模型没给出结论
+            raise fail("模型没有给出最终结论，请重试。")
 
-    answer = last.content  # 本轮最后一条消息就是最终答案
-    steps, chart = _extract_turn(new_messages)
+        answer = last.content  # 本轮最后一条消息就是最终答案
+        steps, chart = _extract_turn(new_messages)
 
     return ChatResponse(answer=answer, steps=steps, chart=chart, thread_id=thread_id)
 

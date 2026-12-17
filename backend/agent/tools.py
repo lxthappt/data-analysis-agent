@@ -1,13 +1,13 @@
 """三个数据分析工具：SQL 查询、Pandas 代码执行、Plotly 图表生成。"""
-import ast
-import io
 import json
 import os
 import sqlite3
+import time
 
-import numpy as np
 import pandas as pd
 from langchain_core.tools import tool
+
+from .sandbox import run_code
 
 # 数据库文件绝对路径（保证任意目录下运行都能找到）
 DB_PATH = os.path.join(
@@ -18,6 +18,8 @@ DB_PATH = os.path.join(
 MAX_OUTPUT_CHARS = 4000
 # SQL 查询最多展示的行数
 MAX_SQL_ROWS = 100
+# 单条 SQL 最长执行时间（秒），超时由 progress handler 中断
+SQL_TIMEOUT_SECONDS = 5
 
 # 只读连接之外，再用 authorizer 做动作白名单：只放行「读」相关动作。
 # INSERT/UPDATE/DELETE/DROP/CREATE/ALTER/ATTACH/PRAGMA 等动作码都不在白名单里。
@@ -34,15 +36,6 @@ def _truncate(text: str) -> str:
     if len(text) <= MAX_OUTPUT_CHARS:
         return text
     return text[:MAX_OUTPUT_CHARS] + f"\n...（输出过长已截断，完整长度 {len(text)} 字符）"
-
-
-def _load_orders_df() -> pd.DataFrame:
-    """把 orders 表整表读成 DataFrame，供 Pandas / 图表工具使用。"""
-    conn = sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True)
-    try:
-        return pd.read_sql_query("SELECT * FROM orders", conn)
-    finally:
-        conn.close()
 
 
 @tool
@@ -62,6 +55,8 @@ def query_sql(sql: str) -> str:
 
     # 第二层：动作白名单。denied 用来区分「被安全策略拒绝」和「SQL 本身写错了」
     denied = []
+    timed_out = False
+    start = time.monotonic()
 
     def authorizer(action, arg1, arg2, dbname, source):
         if action in _ALLOWED_ACTIONS:
@@ -69,24 +64,45 @@ def query_sql(sql: str) -> str:
         denied.append(action)
         return sqlite3.SQLITE_DENY
 
+    def progress_handler():
+        """SQLite 每执行一批虚拟机指令就回调一次，返回非 0 表示中断查询。"""
+        nonlocal timed_out
+        if time.monotonic() - start > SQL_TIMEOUT_SECONDS:
+            timed_out = True
+            return 1
+        return 0
+
     try:
         conn.set_authorizer(authorizer)
+        conn.set_progress_handler(progress_handler, 10000)
         # 第三层：驱动一次只执行一条语句，"SELECT 1; DROP TABLE orders" 会直接报错
-        df = pd.read_sql_query(statement, conn)
+        cursor = conn.execute(statement)
+        if cursor.description is None:
+            # REINDEX 这类不返回结果集的语句不是查询，直接拒绝
+            return "只允许执行查询语句（SELECT / WITH），已拒绝该操作。"
+        columns = [d[0] for d in cursor.description]
+        # 只拉取需要的行数（多取一行用来判断是否被截断），不把完整结果集读进内存
+        rows = cursor.fetchmany(MAX_SQL_ROWS + 1)
     except Exception as e:
-        if denied:
+        if timed_out:
+            return f"SQL 执行超时（超过 {SQL_TIMEOUT_SECONDS} 秒），已中断。"
+        if denied or "not authorized" in str(e).lower():
+            # 后者覆盖 load_extension 这类由 SQLite 原生层拒绝、未经过 authorizer 的情况
             return "只允许执行查询语句（SELECT / WITH），已拒绝该操作。"
         # SQL 写错时把错误信息回传给 LLM，让它自己改
         return f"SQL 执行失败：{e}"
     finally:
+        conn.set_progress_handler(None, 0)   # 清掉回调，避免影响连接的后续使用
         conn.close()
 
-    if len(df) > MAX_SQL_ROWS:
-        # 先截断再补行数说明，保证说明不会被长度上限切掉
-        text = _truncate(df.head(MAX_SQL_ROWS).to_string(index=False))
-        return text + f"\n（共 {len(df)} 行，只展示前 {MAX_SQL_ROWS} 行）"
+    truncated = len(rows) > MAX_SQL_ROWS
+    df = pd.DataFrame.from_records(rows[:MAX_SQL_ROWS], columns=columns)
     # to_string 返回纯文本表格，LLM 能直接读
-    return _truncate(df.to_string(index=False))
+    text = _truncate(df.to_string(index=False))
+    if truncated:
+        # 说明放在截断之后，保证不会被长度上限切掉
+        text += f"\n（结果超过 {MAX_SQL_ROWS} 行，只展示前 {MAX_SQL_ROWS} 行）"
+    return text
 
 
 @tool
@@ -98,44 +114,17 @@ def run_pandas_code(code: str) -> str:
     约定：把「想返回的结果」写在最后一行（不带赋值号），
     例如最后一行写 df.groupby('category')['quantity'].sum()。
     """
-    namespace = {"pd": pd, "np": np, "df": _load_orders_df()}
+    # 在独立子进程里执行：可超时终止、不污染全局状态、不接触真实密钥和原始数据库
+    outcome = run_code("pandas", code)
+    if not outcome["ok"]:
+        return _truncate(outcome["error"])
 
-    # 捕获代码里 print 的输出。
-    # 不去替换全局 sys.stdout：多个请求并发执行时会互相串台，还可能把服务的 stdout 弄坏。
-    # 这里只给「本次执行」注入一个写入内存缓冲的 print。
-    buf = io.StringIO()
-
-    def _print(*args, **kwargs):
-        kwargs.setdefault("file", buf)
-        print(*args, **kwargs)
-
-    namespace["print"] = _print
-
-    try:
-        tree = ast.parse(code)
-    except SyntaxError as e:
-        return f"代码执行失败：语法错误：{e}"
-
-    result = None
-    try:
-        if tree.body and isinstance(tree.body[-1], ast.Expr):
-            # 最后一条语句是「表达式」：先执行前面的语句，再求值这一行并把结果返回
-            head = ast.Module(body=tree.body[:-1], type_ignores=[])
-            exec(compile(head, "<pandas_code>", "exec"), namespace)
-            tail = ast.Expression(body=tree.body[-1].value)
-            result = eval(compile(tail, "<pandas_code>", "eval"), namespace)
-        else:
-            exec(compile(tree, "<pandas_code>", "exec"), namespace)
-    except Exception as e:
-        return f"代码执行失败：{e}"
-
-    # 拼接输出：print 的内容 + 最后表达式的值
     parts = []
-    printed = buf.getvalue().strip()
+    printed = outcome["printed"].strip()
     if printed:
         parts.append("print 输出：\n" + printed)
-    if result is not None:
-        parts.append("结果：\n" + str(result))
+    if outcome["result"] is not None:
+        parts.append("结果：\n" + outcome["result"])
     return _truncate("\n\n".join(parts)) if parts else "代码执行完成（无输出）"
 
 
@@ -147,29 +136,8 @@ def create_chart(code: str) -> str:
     约定：把生成的图表赋值给变量 fig，例如 fig = px.bar(df, x='category')。
     返回图表的 JSON，前端用它渲染。
     """
-    import plotly.express as px
-    import plotly.graph_objects as go
-    from plotly.graph_objects import Figure
+    outcome = run_code("chart", code)
+    if not outcome["ok"]:
+        return _truncate(outcome["error"])
 
-    namespace = {"pd": pd, "np": np, "df": _load_orders_df(), "px": px, "go": go}
-
-    try:
-        exec(code, namespace)
-    except Exception as e:
-        return f"图表生成失败：{e}"
-
-    fig = namespace.get("fig")
-    if fig is None:
-        return "错误：请把生成的图表赋值给变量 fig，例如 fig = px.bar(...)"
-    if not isinstance(fig, Figure):
-        return "错误：变量 fig 不是 Plotly 图表对象，请用 px 或 go 生成图表。"
-
-    try:
-        # 图表里可能有 NaN / Infinity，而浏览器的 JSON.parse 不接受这两个值，
-        # 所以先把它们转成 null，再用 allow_nan=False 保证输出是合法 JSON。
-        chart = json.loads(fig.to_json(), parse_constant=lambda _name: None)
-        chart_json = json.dumps(chart, allow_nan=False, separators=(",", ":"))
-    except Exception as e:
-        return f"图表生成失败：图表无法序列化为 JSON：{e}"
-
-    return json.dumps({"chart_json": chart_json})
+    return json.dumps({"chart_json": outcome["chart_json"]})
