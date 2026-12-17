@@ -82,12 +82,11 @@ def query_sql(sql: str) -> str:
         conn.close()
 
     if len(df) > MAX_SQL_ROWS:
-        text = df.head(MAX_SQL_ROWS).to_string(index=False)
-        text += f"\n...（共 {len(df)} 行，只展示前 {MAX_SQL_ROWS} 行）"
-    else:
-        text = df.to_string(index=False)
+        # 先截断再补行数说明，保证说明不会被长度上限切掉
+        text = _truncate(df.head(MAX_SQL_ROWS).to_string(index=False))
+        return text + f"\n（共 {len(df)} 行，只展示前 {MAX_SQL_ROWS} 行）"
     # to_string 返回纯文本表格，LLM 能直接读
-    return _truncate(text)
+    return _truncate(df.to_string(index=False))
 
 
 @tool
