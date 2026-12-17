@@ -1,5 +1,7 @@
-# Vue 3 + Vite
+# 前端说明
 
-This template should help get you started developing with Vue 3 in Vite. The template uses Vue 3 `<script setup>` SFCs, check out the [script setup docs](https://v3.vuejs.org/api/sfc-script-setup.html#sfc-script-setup) to learn more.
+本项目的前端说明、启动方式与整体架构统一写在根目录的 [README.md](../README.md)，这里不再重复维护。
 
-Learn more about IDE Support for Vue in the [Vue Docs Scaling up Guide](https://vuejs.org/guide/scaling-up/tooling.html#ide-support).
+- 技术栈：Vue 3 + Vite + plotly.js
+- 开发启动：`npm install && npm run dev`（默认 <http://localhost:5173>）
+- 入口文件：[src/App.vue](src/App.vue)

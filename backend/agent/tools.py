@@ -22,7 +22,12 @@ def query_sql(sql: str) -> str:
     """
     import sqlite3
 
-    # 安全第一：用只读模式打开数据库，写操作在连接层就被拒绝
+    # 第一层防护：只放行查询语句，其他一律拒绝，并给 LLM 明确的中文提示
+    sql_clean = sql.strip().rstrip(";").strip().lower()
+    if not sql_clean.startswith(("select", "with")):
+        return "只允许执行 SELECT 查询，已拒绝该语句。"
+
+    # 第二层防护：用只读模式打开数据库，写操作在连接层就被拒绝
     # uri=True 不能省，否则 SQLite 会把 "file:...?mode=ro" 当成普通文件名（静默建空库或直接报错）
     conn = sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True)
     try:
