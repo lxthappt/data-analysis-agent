@@ -14,9 +14,15 @@ from .tools import create_chart, query_sql, run_pandas_code
 load_dotenv()  # 读取 .env 里的 DEEPSEEK_API_KEY
 
 # 1. 配置 LLM（DeepSeek，走 OpenAI 兼容接口）
+api_key = os.getenv("DEEPSEEK_API_KEY")
+if not api_key:
+    raise RuntimeError(
+        "未找到 DEEPSEEK_API_KEY。请先在项目根目录把 .env.example 复制为 .env 并填入密钥。"
+    )
+
 llm = ChatOpenAI(
     model="deepseek-chat",
-    api_key=os.getenv("DEEPSEEK_API_KEY"),
+    api_key=api_key,
     base_url="https://api.deepseek.com",
     temperature=0,  # 数据分析要稳定，设为 0 减少随机性
 )
@@ -35,7 +41,8 @@ def llm_node(state: MessagesState):
 # 3. 定义「路由」：LLM 这轮有没有要求调用工具？
 def should_continue(state: MessagesState):
     last = state["messages"][-1]
-    if last.tool_calls:      # 有工具调用 → 去执行工具
+    # 用 getattr：万一最后一条不是 AIMessage（没有 tool_calls 属性），按「结束」处理
+    if getattr(last, "tool_calls", None):   # 有工具调用 → 去执行工具
         return "tools"
     return END                 # 没有 → 结束，返回最终答案
 
@@ -52,9 +59,20 @@ builder.add_edge("tools", "llm")                  # 工具执行完，回到 LLM
 memory = MemorySaver()
 agent = builder.compile(checkpointer=memory)
 
+# 一次请求最多走多少步（llm ⇄ tools 算 2 步）。
+# 防止模型反复调用工具陷入死循环；正常分析 3~8 步足够。
+MAX_STEPS = 15
+
+
+def make_config(thread_id: str) -> dict:
+    """LangGraph 运行配置：会话 ID + 最大步数。/chat 和命令行共用，保证行为一致。"""
+    return {
+        "configurable": {"thread_id": thread_id},
+        "recursion_limit": MAX_STEPS,
+    }
+
 
 def run(question: str, thread_id: str = "default") -> str:
     """对外的调用入口。thread_id 用于区分不同会话。"""
-    config = {"configurable": {"thread_id": thread_id}}
-    result = agent.invoke({"messages": [("user", question)]}, config=config)
+    result = agent.invoke({"messages": [("user", question)]}, config=make_config(thread_id))
     return result["messages"][-1].content

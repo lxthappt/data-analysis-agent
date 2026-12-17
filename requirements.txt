@@ -19,4 +19,5 @@ numpy==2.4.6
 plotly==7.1.0
 
 # ===== 测试 =====
-pytest
+pytest==9.1.1
+httpx==0.28.1        # fastapi.testclient（TestClient）依赖它，显式声明避免隐式依赖
