@@ -1,93 +1,100 @@
 <script setup>
-import { ref, nextTick } from 'vue'
-import Plotly from 'plotly.js-dist'
+// 页面骨架与对话状态：消息列表、当前会话 ID、加载与错误状态。
+// 具体展示交给子组件，网络请求交给 api/chat.js。
+import { ref } from 'vue'
+import { postChat } from './api/chat.js'
+import MessageList from './components/MessageList.vue'
+import ChatInput from './components/ChatInput.vue'
 
-const messages = ref([])   // 消息列表
+const messages = ref([])
 const input = ref('')
-const threadId = 'demo-' + Math.random().toString(36).slice(2)  // 会话 ID
 const loading = ref(false)
-const chartRefs = ref({})  // 存放每个图表对应的 DOM 引用
+const error = ref('')
+const threadId = ref(null)   // null 表示还没有会话，由后端新建并返回
+
+let nextId = 1
 
 async function send() {
-  const q = input.value.trim()
-  if (!q || loading.value) return
+  const question = input.value.trim()
+  if (!question || loading.value) return   // 空问题不提交；请求执行中不重复提交
+
   input.value = ''
-  messages.value.push({ role: 'user', text: q })
+  error.value = ''
+  messages.value.push({ id: nextId++, role: 'user', text: question })
   loading.value = true
 
-  const resp = await fetch('http://localhost:8000/chat', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ question: q, thread_id: threadId }),
-  })
-  const data = await resp.json()
-
-  messages.value.push({
-    role: 'ai',
-    text: data.answer,
-    steps: data.steps,
-    chart: data.chart,
-  })
-
-  // 渲染图表（要等 DOM 更新完成）
-  if (data.chart) {
-    await nextTick()
-    const el = document.getElementById('chart-' + (messages.value.length - 1))
-    if (el) Plotly.newPlot(el, JSON.parse(data.chart.chart_json))
+  try {
+    const data = await postChat(question, threadId.value)
+    threadId.value = data.thread_id   // 后续追问沿用同一个会话
+    messages.value.push({
+      id: nextId++,
+      role: 'ai',
+      text: data.answer,
+      steps: data.steps || [],
+      chart: data.chart || null,
+    })
+  } catch (e) {
+    error.value = e.message || '请求失败，请稍后重试。'
+  } finally {
+    loading.value = false
   }
-  loading.value = false
+}
+
+function newSession() {
+  if (loading.value) return
+  messages.value = []
+  threadId.value = null   // 清空会话 ID，下一次提问会得到全新上下文
+  error.value = ''
 }
 </script>
 
 <template>
   <div class="chat">
-    <h1>数据分析 Agent</h1>
-
-    <div class="messages">
-      <div v-for="(m, i) in messages" :key="i" :class="['msg', m.role]">
-        <!-- 用户消息 -->
-        <div v-if="m.role === 'user'" class="bubble">{{ m.text }}</div>
-
-        <!-- AI 消息 -->
-        <div v-else class="bubble ai">
-          <!-- 执行过程（可折叠） -->
-          <details v-if="m.steps && m.steps.length">
-            <summary>🔍 执行过程（{{ m.steps.length }} 步）</summary>
-            <div v-for="(s, j) in m.steps" :key="j" class="step">
-              <span class="tool">{{ s.tool }}</span>
-              <pre>{{ JSON.stringify(s.args || s.output, null, 2) }}</pre>
-            </div>
-          </details>
-
-          <!-- 图表 -->
-          <div v-if="m.chart" :id="'chart-' + i" class="chart"></div>
-
-          <!-- 答案文本 -->
-          <div class="answer">{{ m.text }}</div>
-        </div>
-      </div>
-    </div>
-
-    <div class="input-bar">
-      <input v-model="input" @keyup.enter="send"
-             placeholder="输入你的分析问题，例如：各品类销售额排名前3是哪些？" />
-      <button @click="send" :disabled="loading">
-        {{ loading ? '分析中...' : '发送' }}
+    <header class="head">
+      <h1>数据分析 Agent</h1>
+      <button class="new" :disabled="loading || !messages.length" @click="newSession">
+        新会话
       </button>
-    </div>
+    </header>
+
+    <MessageList :messages="messages" :loading="loading" />
+
+    <p v-if="error" class="error">{{ error }}</p>
+
+    <ChatInput v-model="input" :disabled="loading" @send="send" />
   </div>
 </template>
 
 <style scoped>
-.chat { max-width: 800px; margin: 0 auto; font-family: sans-serif; }
-.messages { height: 70vh; overflow-y: auto; padding: 16px; }
-.msg { margin: 12px 0; }
-.user .bubble { background: #e8f0fe; padding: 10px; border-radius: 8px; text-align: right; }
-.ai .bubble { background: #f5f5f5; padding: 10px; border-radius: 8px; }
-.step pre { background: #fff; padding: 8px; border-radius: 4px; font-size: 12px; overflow-x: auto; }
-.tool { font-weight: bold; color: #d63384; }
-.chart { margin: 10px 0; }
-.input-bar { display: flex; gap: 8px; }
-.input-bar input { flex: 1; padding: 10px; }
-.input-bar button { padding: 10px 20px; }
+.chat {
+  max-width: 860px;
+  height: 100vh;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+}
+.head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 12px 16px;
+  border-bottom: 1px solid #e5e5e5;
+}
+.head h1 { font-size: 18px; margin: 0; }
+.new {
+  padding: 6px 12px;
+  border: 1px solid #d0d0d0;
+  border-radius: 6px;
+  background: #fff;
+  cursor: pointer;
+}
+.new:disabled { color: #bbb; cursor: not-allowed; }
+.error {
+  margin: 0 16px 8px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: #fff3f3;
+  color: #b02a37;
+  font-size: 14px;
+}
 </style>
