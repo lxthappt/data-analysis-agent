@@ -11,6 +11,14 @@ function onInput(e) {
   emit('update:modelValue', e.target.value)
 }
 
+function onKeydown(e) {
+  // 中文输入法组字时按回车是「确认候选词」，不能当成提交。
+  // isComposing 是标准判断；keyCode 229 是部分浏览器在组字时的取值。
+  if (e.key !== 'Enter' || e.isComposing || e.keyCode === 229) return
+  e.preventDefault()
+  submit()
+}
+
 function submit() {
   if (props.disabled) return
   emit('send')
@@ -24,7 +32,7 @@ function submit() {
       :disabled="disabled"
       placeholder="输入你的分析问题，例如：各品类销售额排名前 3 是哪些？"
       @input="onInput"
-      @keyup.enter="submit"
+      @keydown="onKeydown"
     />
     <button :disabled="disabled" @click="submit">
       {{ disabled ? '分析中…' : '发送' }}

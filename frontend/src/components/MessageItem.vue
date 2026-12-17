@@ -6,8 +6,10 @@ defineProps({
   message: { type: Object, required: true },
 })
 
-function formatJson(value) {
-  return JSON.stringify(value, null, 2)
+// 工具返回的文本（多行 SQL / Pandas 结果）直接展示原文；
+// 只有对象（例如工具调用参数 args）才格式化成 JSON。
+function formatValue(value) {
+  return typeof value === 'string' ? value : JSON.stringify(value, null, 2)
 }
 </script>
 
@@ -15,6 +17,7 @@ function formatJson(value) {
   <div :class="['msg', message.role]">
     <div v-if="message.role === 'user'" class="bubble">
       {{ message.text }}
+      <span v-if="message.failed" class="failed">发送失败</span>
     </div>
 
     <div v-else class="bubble ai">
@@ -26,7 +29,7 @@ function formatJson(value) {
             <span class="tool">{{ s.tool }}</span>
             <span class="kind">{{ s.type === 'tool_call' ? '调用' : '返回' }}</span>
           </div>
-          <pre>{{ formatJson(s.type === 'tool_call' ? s.args : s.output) }}</pre>
+          <pre>{{ formatValue(s.type === 'tool_call' ? s.args : s.output) }}</pre>
         </div>
       </details>
 
@@ -51,6 +54,12 @@ function formatJson(value) {
   word-break: break-word;
 }
 .user .bubble { background: #e8f0fe; }
+.failed {
+  display: block;
+  margin-top: 4px;
+  font-size: 12px;
+  color: #b02a37;
+}
 .ai .bubble { background: #f5f6f8; width: 100%; }
 .steps { margin-bottom: 10px; }
 .steps summary { cursor: pointer; color: #555; font-size: 14px; }

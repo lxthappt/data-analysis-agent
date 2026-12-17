@@ -10,17 +10,41 @@ const messages = ref([])
 const input = ref('')
 const loading = ref(false)
 const error = ref('')
-const threadId = ref(null)   // null 表示还没有会话，由后端新建并返回
+const threadId = ref(null)        // null 表示还没有会话，由后端新建并返回
+const retryTarget = ref(null)     // 发送失败的那条消息，点「重试」时复用
+
+const MAX_QUESTION_LENGTH = 2000  // 与后端 ChatRequest 的限制保持一致
 
 let nextId = 1
 
 async function send() {
   const question = input.value.trim()
   if (!question || loading.value) return   // 空问题不提交；请求执行中不重复提交
+  if (question.length > MAX_QUESTION_LENGTH) {
+    error.value = `问题过长（${question.length} 字），最多 ${MAX_QUESTION_LENGTH} 字，请精简后再试。`
+    return   // 不清空输入框，用户可以直接删减
+  }
 
   input.value = ''
+  await ask(question, null)
+}
+
+/**
+ * 发送一次提问。
+ * failedMsg：重试时传入之前失败的那条消息，复用它而不是再插一条重复的用户气泡。
+ */
+async function ask(question, failedMsg) {
+  let msg
+  if (failedMsg) {
+    msg = failedMsg
+  } else {
+    messages.value.push({ id: nextId++, role: 'user', text: question, failed: false })
+    // 取数组里的响应式代理来修改，直接改原始对象不会触发重新渲染
+    msg = messages.value[messages.value.length - 1]
+  }
+
+  msg.failed = false
   error.value = ''
-  messages.value.push({ id: nextId++, role: 'user', text: question })
   loading.value = true
 
   try {
@@ -33,17 +57,27 @@ async function send() {
       steps: data.steps || [],
       chart: data.chart || null,
     })
+    retryTarget.value = null
   } catch (e) {
+    // 失败时保留用户的问题并标记为失败，用户可以点「重试」，输入不会丢失
+    msg.failed = true
+    retryTarget.value = msg
     error.value = e.message || '请求失败，请稍后重试。'
   } finally {
     loading.value = false
   }
 }
 
+function retry() {
+  if (!retryTarget.value || loading.value) return
+  ask(retryTarget.value.text, retryTarget.value)
+}
+
 function newSession() {
   if (loading.value) return
   messages.value = []
   threadId.value = null   // 清空会话 ID，下一次提问会得到全新上下文
+  retryTarget.value = null
   error.value = ''
 }
 </script>
@@ -59,7 +93,10 @@ function newSession() {
 
     <MessageList :messages="messages" :loading="loading" />
 
-    <p v-if="error" class="error">{{ error }}</p>
+    <p v-if="error" class="error">
+      {{ error }}
+      <button v-if="retryTarget" class="retry" :disabled="loading" @click="retry">重试</button>
+    </p>
 
     <ChatInput v-model="input" :disabled="loading" @send="send" />
   </div>
@@ -97,4 +134,14 @@ function newSession() {
   color: #b02a37;
   font-size: 14px;
 }
+.retry {
+  margin-left: 8px;
+  padding: 2px 10px;
+  border: 1px solid #d99aa0;
+  border-radius: 4px;
+  background: #fff;
+  color: #b02a37;
+  cursor: pointer;
+}
+.retry:disabled { color: #ccc; border-color: #ddd; cursor: not-allowed; }
 </style>
