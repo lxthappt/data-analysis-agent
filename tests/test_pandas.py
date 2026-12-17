@@ -98,3 +98,51 @@ def test_concurrent_execution_does_not_mix_output():
         lines = [l for l in results[tag].splitlines() if l.startswith("T")]
         assert lines == [f"{tag}-1", f"{tag}-2"], f"{tag} 的输出被串台：{lines}"
     assert sys.stdout is real_stdout   # 全局 stdout 没被弄坏
+
+
+def test_df_info_output_is_captured():
+    """df.info() 直接写 sys.stdout，现在统一由子进程捕获。"""
+    r = run_pandas_code.invoke("df.info()")
+    assert "print 输出：" in r
+    assert "RangeIndex: 1000 entries" in r
+    assert "order_id" in r
+
+
+def test_multiline_output_keeps_line_breaks():
+    r = run_pandas_code.invoke("print('第一行')\nprint('第二行')")
+    assert "第一行\n第二行" in r
+
+
+def test_infinite_loop_is_terminated(monkeypatch):
+    """死循环会被真正终止（子进程被杀掉），而不是一直占着线程。"""
+    import agent.sandbox as sandbox
+    monkeypatch.setattr(sandbox, "CODE_TIMEOUT_SECONDS", 2)
+
+    r = run_pandas_code.invoke("while True: pass")
+    assert "代码执行超时" in r
+
+    # 超时后服务照常可用
+    assert "结果：" in run_pandas_code.invoke("df.shape")
+
+
+def test_child_crash_is_reported():
+    r = run_pandas_code.invoke("import os\nos._exit(3)")
+    assert "子进程异常退出" in r
+
+
+def test_api_key_is_not_visible_in_child():
+    r = run_pandas_code.invoke("print('DEEPSEEK_API_KEY' in __import__('os').environ)")
+    assert "False" in r
+
+
+def test_global_state_is_not_polluted_across_calls():
+    """子进程里改 pd 的全局配置，不会影响后续请求。"""
+    run_pandas_code.invoke("pd.options.display.max_rows = 1")
+    r = run_pandas_code.invoke("df.head(5)")
+    assert r.count("\n") >= 5   # 仍然是完整的 5 行，没有被 max_rows=1 截断
+
+
+def test_original_database_is_untouched(db_state):
+    before = db_state()
+    run_pandas_code.invoke("df['price'] = 0\ndf['price'].sum()")
+    assert db_state() == before

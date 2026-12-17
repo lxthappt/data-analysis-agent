@@ -1,9 +1,13 @@
-"""FastAPI 接口测试：请求校验、响应结构、多轮会话、后端异常。
+"""FastAPI 接口测试：请求校验、响应结构、多轮会话、后端异常、失败恢复与并发。
 
 使用 TestClient + 假模型，不请求真实 DeepSeek API。
 """
+import threading
+import time
+
 import pytest
 from fastapi.testclient import TestClient
+from langchain_core.messages import AIMessage, ToolMessage
 
 import main as main_module
 
@@ -66,14 +70,14 @@ def test_too_long_question(client):
     assert client.post("/chat", json={"question": "x" * 3000}).status_code == 422
 
 
-def test_backend_exception_returns_500(client, fake_llm):
+def test_backend_exception_returns_500(client, fake_llm, monkeypatch):
     class Boom:
         def invoke(self, messages):
             raise RuntimeError("模拟模型接口失败")
 
     import agent.agent as agent_module
     fake_llm([("text", "不会走到这里")])
-    agent_module.llm_with_tools = Boom()
+    monkeypatch.setattr(agent_module, "llm_with_tools", Boom())   # 用 monkeypatch，测试结束后自动还原
 
     resp = client.post("/chat", json={"question": "你好", "thread_id": "api-boom"})
     assert resp.status_code == 500
@@ -110,3 +114,151 @@ def test_new_thread_does_not_inherit_context(client, fake_llm):
     contents = [m.content for m in llm.calls[1]]
     assert "旧会话的问题" not in contents
     assert "新会话的问题" in contents
+
+
+# ---------------------------------------------------------------- 失败恢复与会话状态
+
+def _assert_no_dangling_tool_calls(messages):
+    """每条带 tool_calls 的 AIMessage 后面必须紧跟 ToolMessage，否则模型接口会报 400。"""
+    for i, m in enumerate(messages):
+        if isinstance(m, AIMessage) and m.tool_calls:
+            nxt = messages[i + 1] if i + 1 < len(messages) else None
+            assert isinstance(nxt, ToolMessage), f"第 {i} 条 AIMessage(tool_calls) 后面没有 ToolMessage"
+
+
+def _thread_messages(thread_id):
+    from agent.agent import agent, make_config
+    return agent.get_state(make_config(thread_id)).values.get("messages", [])
+
+
+def test_recursion_error_does_not_break_the_session(client, fake_llm):
+    """一轮正常对话后触发步数上限：会话必须回滚，同一 thread_id 之后还能继续用。"""
+    fake_llm([("text", "第一轮答案")])
+    assert client.post("/chat", json={"question": "问题一", "thread_id": "rec-1"}).status_code == 200
+    before = _thread_messages("rec-1")
+
+    # 永远要求调工具 → 触发 GraphRecursionError
+    fake_llm([("tool", "query_sql", {"sql": "SELECT 1"})])
+    failed = client.post("/chat", json={"question": "问题二", "thread_id": "rec-1"})
+    assert failed.status_code == 500
+    assert "步骤超过上限" in failed.json()["detail"]
+
+    # 状态回到调用前，没有悬空的 AIMessage(tool_calls)
+    assert [m.id for m in _thread_messages("rec-1")] == [m.id for m in before]
+    _assert_no_dangling_tool_calls(_thread_messages("rec-1"))
+
+    # 同一 thread_id 再次提问可以正常完成
+    fake_llm([("text", "第二轮答案")])
+    ok = client.post("/chat", json={"question": "问题三", "thread_id": "rec-1"})
+    assert ok.status_code == 200
+    assert ok.json()["answer"] == "第二轮答案"
+
+
+def test_llm_exception_does_not_pollute_session(client, fake_llm, monkeypatch):
+    """模型接口抛异常时，本轮提问不能残留在会话里。"""
+    import agent.agent as agent_module
+
+    class Boom:
+        def invoke(self, messages):
+            raise RuntimeError("接口挂了")
+
+    fake_llm([("text", "不会用到")])
+    monkeypatch.setattr(agent_module, "llm_with_tools", Boom())
+
+    failed = client.post("/chat", json={"question": "问题一", "thread_id": "boom-1"})
+    assert failed.status_code == 500
+    assert _thread_messages("boom-1") == []   # 本轮提问已回滚
+
+    fake_llm([("text", "之后正常")])
+    ok = client.post("/chat", json={"question": "问题二", "thread_id": "boom-1"})
+    assert ok.status_code == 200 and ok.json()["answer"] == "之后正常"
+
+
+# ---------------------------------------------------------------- 并发与锁
+
+class SlowLLM:
+    """记录同时在执行的模型调用数，用来验证同会话串行、跨会话并行。"""
+
+    def __init__(self, delay=0.3):
+        self.delay = delay
+        self._lock = threading.Lock()
+        self.current = 0
+        self.max_concurrent = 0
+
+    def invoke(self, messages):
+        with self._lock:
+            self.current += 1
+            self.max_concurrent = max(self.max_concurrent, self.current)
+        time.sleep(self.delay)
+        with self._lock:
+            self.current -= 1
+        return AIMessage(content="ok")
+
+
+def _run_parallel(client, payloads):
+    results = {}
+
+    def worker(i, body):
+        results[i] = client.post("/chat", json=body).status_code
+
+    threads = [threading.Thread(target=worker, args=(i, b)) for i, b in enumerate(payloads)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    return results
+
+
+def test_same_thread_requests_are_serialized(client, monkeypatch):
+    import agent.agent as agent_module
+    slow = SlowLLM()
+    monkeypatch.setattr(agent_module, "llm_with_tools", slow)
+
+    results = _run_parallel(client, [
+        {"question": f"问题{i}", "thread_id": "same"} for i in range(3)
+    ])
+    assert set(results.values()) == {200}
+    assert slow.max_concurrent == 1   # 同一会话严格串行
+
+
+def test_different_threads_run_in_parallel(client, monkeypatch):
+    import agent.agent as agent_module
+    slow = SlowLLM()
+    monkeypatch.setattr(agent_module, "llm_with_tools", slow)
+
+    results = _run_parallel(client, [
+        {"question": f"问题{i}", "thread_id": f"diff-{i}"} for i in range(3)
+    ])
+    assert set(results.values()) == {200}
+    assert slow.max_concurrent > 1    # 不同会话互不阻塞
+
+
+def test_locks_are_released_and_cleaned_up(client, fake_llm, monkeypatch):
+    """请求结束后锁条目会被删除，不会随会话数无限增长；异常后锁也必须释放。"""
+    fake_llm([("text", "答案")])
+    for i in range(3):
+        client.post("/chat", json={"question": "你好"})   # 不传 thread_id，每次新建会话
+
+    assert main_module._locks == {}
+    assert main_module._lock_users == {}
+
+    # 异常路径：锁同样要释放
+    import agent.agent as agent_module
+
+    class Boom:
+        def invoke(self, messages):
+            raise RuntimeError("接口挂了")
+
+    monkeypatch.setattr(agent_module, "llm_with_tools", Boom())
+    assert client.post("/chat", json={"question": "你好", "thread_id": "lock-boom"}).status_code == 500
+    assert main_module._locks == {}
+
+
+# ---------------------------------------------------------------- 访问限制
+
+def test_non_local_client_is_rejected(fake_llm):
+    """非本机请求返回 403：即使有人用 --host 0.0.0.0 启动也不会对外暴露。"""
+    fake_llm([("text", "答案")])
+    remote = TestClient(main_module.app, client=("203.0.113.7", 12345))
+    assert remote.post("/chat", json={"question": "你好"}).status_code == 403
+    assert remote.get("/health").status_code == 403

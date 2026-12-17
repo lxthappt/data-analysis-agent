@@ -1,4 +1,6 @@
-"""query_sql 工具测试：正常查询、只读保护、输出限制。"""
+"""query_sql 工具测试：正常查询、只读保护、输出限制、超时中断。"""
+import time
+
 import pytest
 
 from agent.tools import query_sql
@@ -76,3 +78,49 @@ def test_result_row_limit():
 def test_output_length_limit():
     r = query_sql.invoke("SELECT * FROM orders")
     assert len(r) < 5000
+
+
+def test_result_row_limit_message():
+    """截断时明确说明只展示了前 100 行（并说明结果被截断）。"""
+    r = query_sql.invoke("SELECT * FROM orders")
+    assert "只展示前 100 行" in r
+
+
+def test_large_result_is_not_fully_materialized():
+    """三表笛卡尔积有 10 亿行：只拉取前 100 行，所以能很快返回而不是内存爆炸。"""
+    r = query_sql.invoke("SELECT * FROM orders a, orders b, orders c")
+    assert "只展示前 100 行" in r
+    assert len(r) < 5000
+
+
+def test_slow_query_is_interrupted(monkeypatch, db_state):
+    """必须全量计算的慢查询会被 progress handler 中断。"""
+    import agent.tools as tools_module
+    monkeypatch.setattr(tools_module, "SQL_TIMEOUT_SECONDS", 1)
+
+    before = db_state()
+    start = time.monotonic()
+    r = query_sql.invoke("SELECT COUNT(*) FROM orders a, orders b, orders c")
+    elapsed = time.monotonic() - start
+
+    assert "SQL 执行超时" in r
+    assert elapsed < 5          # 1 秒超时，不应该拖很久
+    assert db_state() == before  # 超时不影响数据库内容
+
+    # 超时后连接和回调都已清理，后续查询照常可用
+    assert "1000" in query_sql.invoke("SELECT COUNT(*) AS n FROM orders")
+
+
+@pytest.mark.parametrize("sql", [
+    "REINDEX",                          # 不返回结果集的语句
+    "REINDEX orders",
+    "SELECT load_extension('/tmp/x.so')",   # 由 SQLite 原生层拒绝
+    "VACUUM",
+    "ANALYZE",
+])
+def test_security_rejection_message_is_unified(sql, db_state):
+    """所有被安全策略拒绝的语句都返回同一句中文提示，不回显底层英文错误。"""
+    before = db_state()
+    r = query_sql.invoke(sql)
+    assert r == "只允许执行查询语句（SELECT / WITH），已拒绝该操作。"
+    assert db_state() == before

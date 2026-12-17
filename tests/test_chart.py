@@ -61,3 +61,24 @@ def test_missing_fig_variable():
 def test_fig_is_not_a_chart():
     r = create_chart.invoke("fig = 123")
     assert "不是 Plotly 图表对象" in r
+
+
+def test_print_in_chart_does_not_leak_to_server_stdout(capsys):
+    """create_chart 里的 print 由子进程捕获，不会打到服务端控制台。"""
+    create_chart.invoke("print('hello-from-chart')\nfig = px.bar(df, x='category')")
+    captured = capsys.readouterr()
+    assert "hello-from-chart" not in captured.out
+
+
+def test_chart_code_timeout(monkeypatch):
+    import agent.sandbox as sandbox
+    monkeypatch.setattr(sandbox, "CODE_TIMEOUT_SECONDS", 2)
+
+    r = create_chart.invoke("while True: pass\nfig = px.bar(df, x='category')")
+    assert "代码执行超时" in r
+
+
+def test_original_database_is_untouched(db_state):
+    before = db_state()
+    create_chart.invoke("fig = px.bar(df, x='category', y='quantity')")
+    assert db_state() == before
