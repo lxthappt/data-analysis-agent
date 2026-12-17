@@ -79,9 +79,14 @@ sequenceDiagram
 
 其他保护：
 - `thread_id` 缺省时后端生成 `web-<uuid>` 并在响应中回传，前端后续追问沿用该值
-- 同一 `thread_id` 的请求用进程内 `threading.Lock` 串行执行，避免交错写同一会话状态
-- `config["recursion_limit"] = MAX_STEPS`（15）；超限抛 `GraphRecursionError`，接口转成中文 500 提示
-- 模型异常、工具异常统一由 `try/except` 转成 `HTTPException(500)`
+- 同一 `thread_id` 的请求用进程内锁串行执行；锁按引用计数管理，请求全部结束后删除条目
+- `config["recursion_limit"] = MAX_STEPS`（15）；超限抛 `GraphRecursionError`
+- **失败回滚**：任何异常（步数超限、模型接口报错、模型没给出结论）都会先用
+  `agent.update_state(config, {"messages": [RemoveMessage(...)]}, as_node="tools")`
+  删掉本轮新增的消息，把会话恢复到调用前的状态，再返回 500。
+  不这样做的话，会话里会残留一条没有对应 `ToolMessage` 的 `AIMessage(tool_calls)`，
+  该 `thread_id` 之后的请求都会因消息序列不完整而失败。
+- 非本机请求在中间件层直接返回 403（即使有人用 `--host 0.0.0.0` 启动）
 
 ## 4. 三个工具的执行过程
 
@@ -91,42 +96,35 @@ sequenceDiagram
 sql 字符串
   → sqlite3.connect("file:.../ecommerce.db?mode=ro", uri=True)   # 第 1 层：只读连接
   → conn.set_authorizer(白名单)                                  # 第 2 层：只放行 SELECT/READ/FUNCTION/RECURSIVE
-  → pd.read_sql_query(sql, conn)                                 # 第 3 层：驱动一次只执行一条语句
-  → 最多展示 100 行 → df.to_string(index=False) → 超过 4000 字符截断
-  → 被白名单拒绝 → "只允许执行查询语句（SELECT / WITH），已拒绝该操作。"
-  → 其他异常   → "SQL 执行失败：<原因>"（回传给 LLM 让它自我修正）
+  → conn.set_progress_handler(超时回调, 10000)                     # 超过 5 秒中断查询
+  → cursor = conn.execute(statement)                             # 第 3 层：驱动一次只执行一条语句
+  → cursor.description 为 None（REINDEX 等不返回结果集的语句）→ 统一拒绝
+  → cursor.fetchmany(MAX_SQL_ROWS + 1)                           # 限量拉取，不物化完整结果集
+  → pd.DataFrame.from_records(...) → to_string → 超过 4000 字符截断
+  → 被拒绝 / 超时 → 统一中文提示；其他异常 → "SQL 执行失败：<原因>"（回传给 LLM 自我修正）
+  → finally：清掉 progress handler 并关闭连接
 ```
 `uri=True` 不可省略，否则 SQLite 会把 `file:...?mode=ro` 当成普通文件名。
 
 三层里没有任何一层依赖「字符串前缀判断」，因此 `WITH x AS (SELECT 1) DELETE FROM orders`
 这类绕过前缀的语句同样会被拒绝。
 
-### run_pandas_code
+### run_pandas_code / create_chart（子进程执行）
 
 ```
 code 字符串
-  → ast.parse(code)                       # 语法错误直接返回中文提示
-  → namespace = {pd, np, df, print}       # df 由 _load_orders_df() 从 orders 表读入
-  → 若最后一条语句是 ast.Expr：exec 前面的语句 + eval 最后一行 → 得到 result
-    否则：整体 exec，result 为 None
-  → 返回 "print 输出：...\n\n结果：..."（超过 4000 字符截断）
+  → sandbox.run_code(mode, code)
+      → 复制 ecommerce.db 到临时目录（子进程用的是副本）
+      → subprocess.Popen([python, "-I", sandbox.py], env 只含 PATH/HOME/LANG)
+      → communicate(timeout=30)；超时 → killpg(SIGKILL) 杀掉整个进程组
+      → 解析子进程返回的 JSON；子进程崩溃 → 返回「子进程异常退出（退出码 N）」
+  → 子进程内：ast.parse → redirect_stdout 捕获全部输出（含 df.info()）
+      → pandas 模式：最后一条是表达式则 exec 前面的语句 + eval 最后一行
+      → chart 模式：校验 fig 是 Figure，NaN/Infinity 转 null 后序列化
+  → 父进程拼接 "print 输出 / 结果"，超过 4000 字符截断
 ```
-- `print` 是**注入到本次命名空间**的函数，写入内存缓冲；**不修改全局 `sys.stdout`**，
-  因此并发请求之间不会串台，也不会破坏服务自身的日志输出。
-- 「最后一行是不是表达式」用 AST 判断，而不是字符串规则（`"=" not in line` 之类），
-  所以 `df[df.quantity >= 3]`、多行表达式、结尾是 `for` 循环的代码都能正确执行。
-
-### create_chart
-
-```
-code 字符串
-  → namespace = {pd, np, df, px, go}
-  → exec(code)
-  → 取出 namespace["fig"]：没有 → 中文提示；不是 Figure → 中文提示
-  → fig.to_json() → json.loads(parse_constant=None) 把 NaN/Infinity 转成 null
-  → json.dumps(allow_nan=False) → {"chart_json": "<Figure JSON 字符串>"}
-```
-前端拿到后 `JSON.parse(chart_json)` 再交给 `Plotly.newPlot`。
+这样做的原因：线程 timeout 无法真正终止死循环；进程内 exec 会污染 `pd` 全局状态、
+让代码拿到 API Key、并且 `df.info()` 这类输出无法捕获。**它仍然不是安全沙箱**，详见 README 的安全说明。
 
 ## 5. 多轮对话记忆
 
@@ -139,8 +137,9 @@ flowchart TD
 ```
 
 - `thread_id` 由调用方传入；`/chat` 不传时由后端生成并在响应中回传，`agent.run()` 的默认值仍是 `"default"`（命令行单轮使用）。
-- 记忆只在进程内存中，服务重启即丢失。
-- 同一 `thread_id` 的并发请求在 `/chat` 里用进程内锁串行执行。
+- 记忆只在进程内存中，服务重启即丢失；`MemorySaver` 没有会话淘汰机制。
+- 同一 `thread_id` 的并发请求在 `/chat` 里用进程内锁串行执行（引用计数，用完即删）。
+- 请求失败时会回滚本轮新增的消息，因此失败不会污染会话，也不会影响之前的历史。
 
 ## 6. 数据在各模块间的流动
 
@@ -149,10 +148,10 @@ flowchart TD
 | 用户问题 | 前端 | `/chat` → `agent.invoke` | 字符串 → `HumanMessage` |
 | 工具调用请求 | DeepSeek | `ToolNode` | `AIMessage.tool_calls[{name,args,id}]` |
 | SQL 结果 / 分析结果 | 工具 | `llm_node`（下一轮推理） | `ToolMessage.content` 纯文本（≤4000 字符） |
-| 图表 | `create_chart` | `/chat` → 前端 | `{"chart_json": "..."}` JSON 字符串 |
+| 图表 | `create_chart`（子进程） | `/chat` → 前端 | `{"chart_json": "..."}` JSON 字符串 |
 | 执行步骤 | `/chat` 遍历**本轮**消息 | 前端可折叠面板 | `steps[{type,tool,args|output}]` |
 | 会话 ID | `/chat`（生成或沿用） | 前端保存并回传 | 字符串 |
-| 会话历史 | `MemorySaver` | 下一次同 `thread_id` 的 `llm_node` | `messages` 列表 |
+| 会话历史 | `MemorySaver` | 下一次同 `thread_id` 的 `llm_node` | `messages` 列表（失败时回滚本轮新增部分） |
 
 ## 7. 前端结构
 
@@ -173,4 +172,11 @@ frontend/src/
 `App.vue` 把 `thread_id` 存下来用于后续追问，并把结果 push 进 `messages` →
 `MessageList` / `MessageItem` 展示，`ChartView` 负责画图。
 
-前端通过 `fetch('http://localhost:8000/chat')` 调用后端；后端 CORS 只允许 `http://localhost:5173`。
+前端交互细节：
+- `postChat` 用 `AbortController` 控制 120 秒超时，超时或网络失败都抛出可读的中文错误。
+- 发送失败时保留用户问题并标记「发送失败」，错误栏提供「重试」按钮；重试复用原消息，不会重复提交。
+- `ChatInput` 用 `keydown` + `isComposing` 判断，中文输入法组字时按回车不会提交。
+- 提交前校验长度（2000 字，与后端一致），超长时提示并保留输入内容。
+- `tool_result` 是字符串时直接展示原文（保留多行换行），只有对象（工具调用参数）才格式化成 JSON。
+
+前端通过 `fetch('http://localhost:8000/chat')` 调用后端；后端 CORS 只允许 `http://localhost:5173`，且只接受本机请求。

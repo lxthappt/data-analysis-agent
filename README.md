@@ -8,10 +8,12 @@
 
 - 🧠 **双引擎自动选择** —— 简单聚合走 `query_sql`，多步计算 / 自定义逻辑走 `run_pandas_code`，由 LLM 根据问题自行判断
 - 📊 **交互式图表** —— 说「画个图」，Agent 调用 `create_chart` 生成 Plotly 图表，前端直接渲染，支持缩放、悬停
-- 🔍 **执行过程可视化** —— 每一步调用了哪个工具、传了什么参数、返回了什么，前端可折叠回看（只显示**本轮**的步骤）
-- 💬 **多轮对话** —— 基于 LangGraph `MemorySaver` + `thread_id` 记住同一会话的上下文，支持「刚才那个结果里……」这类追问；不同会话互相隔离
-- 🔒 **SQL 只读防护** —— 只读连接 + SQLite `authorizer` 动作白名单 + 单语句执行，三层拦截，写操作无法执行
-- 🧪 **自动化测试** —— 56 个 pytest 用例，覆盖三个工具、Agent 工具循环、多轮会话和接口；Agent 层全部使用假模型，不依赖真实 API
+- 🔍 **执行过程可视化** —— 每一步调用了哪个工具、传了什么参数、返回了什么，前端可折叠回看（只显示**本轮**的步骤，多行结果保持原始换行）
+- 💬 **多轮对话** —— 基于 LangGraph `MemorySaver` + `thread_id` 记住同一会话的上下文，支持「刚才那个结果里……」这类追问；不同会话互相隔离；单次请求失败不会损坏会话
+- 🔒 **SQL 只读防护** —— 只读连接 + SQLite `authorizer` 动作白名单 + 单语句执行，三层拦截，写操作无法执行；另有 5 秒执行超时
+- 🧪 **动态代码在子进程执行** —— Pandas / 图表代码在独立子进程里运行：可超时终止、不继承 API Key、使用数据库副本、输出统一捕获
+- 🛡️ **失败可恢复** —— 请求失败时保留问题并可一键重试；请求超时、模型异常、步数超限都有明确中文提示
+- 🧪 **自动化测试** —— 80 个 pytest 用例，覆盖三个工具、Agent 工具循环、多轮会话、失败恢复、并发和接口；Agent 层全部使用假模型，不依赖真实 API
 - ⚡ **零外部数据库** —— SQLite 文件由脚本一键生成，克隆即可跑
 
 ## 技术栈
@@ -147,8 +149,11 @@ python db/init_db.py
 
 ```bash
 # 必须在 backend 目录下启动（main.py 里是 from agent.agent import agent）
-uvicorn main:app --reload --port 8000
+uvicorn main:app --reload --port 8000 --host 127.0.0.1
 ```
+
+> `--host 127.0.0.1` 是默认值，这里显式写出来是为了强调：**本服务只允许本机访问**。
+> 即使用 `--host 0.0.0.0` 启动，后端也会拒绝非本机请求（返回 403）。
 
 - 接口地址：<http://localhost:8000>
 - 自动生成的接口文档：<http://localhost:8000/docs>
@@ -262,20 +267,36 @@ curl -X POST http://localhost:8000/chat \
 
 ## 安全设计
 
+**定位：这是一个本地可信环境下的个人学习 / 演示项目，不是可以对外提供服务的产品。**
+
 | 措施 | 实现位置 | 说明 |
 |------|---------|------|
 | 只读连接 | [tools.py](backend/agent/tools.py) `query_sql` | 以 `mode=ro` URI 打开 SQLite，写操作在驱动层失败 |
 | 动作白名单 | 同上 | `conn.set_authorizer` 只放行 `SELECT` / `READ` / `FUNCTION` / `RECURSIVE`，`INSERT`/`UPDATE`/`DELETE`/`DROP`/`CREATE`/`ALTER`/`ATTACH`/`PRAGMA` 全部拒绝 |
 | 单语句执行 | 同上 | 驱动一次只执行一条语句，`SELECT 1; DROP TABLE orders` 直接报错 |
-| 统一拒绝提示 | 同上 | 被安全策略拒绝时返回「只允许执行查询语句（SELECT / WITH），已拒绝该操作。」 |
-| 输出上限 | 三个工具 | 返回给 LLM 的文本最多 4000 字符，SQL 最多展示 100 行 |
-| 图表 JSON 校验 | `create_chart` | `NaN` / `Infinity` 转成 `null`，保证前端 `JSON.parse` 不会失败 |
+| 查询超时 | 同上 | `set_progress_handler` 超过 5 秒中断查询，返回中文提示 |
+| 限量拉取 | 同上 | `cursor.fetchmany(101)`，不把完整结果集读进内存 |
+| 统一拒绝提示 | 同上 | 被安全策略拒绝的语句统一返回「只允许执行查询语句（SELECT / WITH），已拒绝该操作。」 |
+| 子进程执行 | [sandbox.py](backend/agent/sandbox.py) | Pandas / 图表代码在独立子进程执行：30 秒超时后终止整个进程组；只传 `PATH`/`HOME`/`LANG`，**不传 API Key**；使用数据库副本；stdout 统一捕获 |
+| 仅本机访问 | [main.py](backend/main.py) | 应用层中间件拒绝非本机请求（403）；CORS 仅允许 `http://localhost:5173` |
 | 密钥隔离 | `.env` + `.gitignore` | Key 不进入代码、不进入提交 |
-| 跨域限制 | [main.py](backend/main.py) | CORS 仅允许 `http://localhost:5173` |
 
-> ⚠️ **如实说明**：`run_pandas_code` 和 `create_chart` 使用 `exec` 执行模型生成的代码，命名空间里只预置 `pd` / `np` / `df` / `px` / `go`，
-> 但**没有禁用 `__builtins__`**，代码仍可通过 `__import__` 访问系统，因此**这不是安全沙箱**。
-> 当前定位是**降低误操作风险**，适用于本地可信环境。若要对外部署，必须改为子进程 / 容器隔离执行。
+### ⚠️ 关于动态代码执行，必须如实说明
+
+`run_pandas_code` 和 `create_chart` 执行的是**模型生成的 Python 代码**。子进程隔离解决了
+「死循环占死线程」「跨请求污染全局状态」「进程内拿到 API Key」「通过 SQL 连接改库」这几类问题，
+但它**不是安全沙箱**：
+
+- 代码仍以**同一个系统用户**身份运行，可以读写本机文件（包括 `.env`）、访问网络、再启动进程；
+- 内存上限依赖 `setrlimit`，**在 macOS 上不生效**（系统拒绝设置），只有 Linux 上有效；
+- 数据库副本只能防止「通过 SQLite 连接写入」影响原始库，代码仍可直接操作文件系统。
+
+因此：
+
+- **禁止**把当前版本部署为面向不可信用户的公网服务；
+- 只在**本地可信环境**、自己知道数据不重要、模型输入可控的前提下使用；
+- 如果确实需要对外部署，必须改成真正的隔离（独立进程 + 无密钥环境 + 只读挂载 / 文件系统隔离 + 资源限制 + 超时），
+  这已超出当前项目范围。
 
 ## 测试
 
@@ -285,15 +306,15 @@ curl -X POST http://localhost:8000/chat \
 pytest tests/ -v
 ```
 
-覆盖内容（56 个用例，全部使用假模型，不请求真实 DeepSeek API）：
+覆盖内容（80 个用例，全部使用假模型，不请求真实 DeepSeek API）：
 
 | 文件 | 覆盖 |
 |------|------|
-| `tests/test_sql.py` | 正常查询、CTE、递归 CTE、非法 SQL、6 类写操作、多语句、ATTACH/PRAGMA；并验证数据库内容未被改动 |
-| `tests/test_pandas.py` | 统计分析、DataFrame 操作、print 输出、异常、未定义变量、语法错误、输出截断、多次执行互不影响、并发输出不串台 |
-| `tests/test_chart.py` | 正常生成、JSON 在浏览器语义下合法、NaN/Infinity 处理、空数据、非法配置、缺少 `fig` |
+| `tests/test_sql.py` | 正常查询、CTE、递归 CTE、非法 SQL、6 类写操作、多语句、ATTACH/PRAGMA；统一拒绝提示；超时中断；大结果集不完整物化；并验证数据库内容未被改动 |
+| `tests/test_pandas.py` | 统计分析、DataFrame 操作、print / `df.info()` 输出、异常、未定义变量、语法错误、输出截断、多次执行互不影响、并发输出不串台、死循环超时终止、子进程崩溃、看不到 API Key、全局状态不污染 |
+| `tests/test_chart.py` | 正常生成、JSON 在浏览器语义下合法、NaN/Infinity 处理、空数据、非法配置、缺少 `fig`、绘图代码超时、`print` 不打到服务端控制台 |
 | `tests/test_agent.py` | 工具调用循环、工具失败回传、多轮上下文、会话隔离、步数上限 |
-| `tests/test_api.py` | 正常请求、参数校验、图表单独返回、会话 ID 生成、后端异常、多轮会话只返回本轮步骤 |
+| `tests/test_api.py` | 正常请求、参数校验、图表单独返回、会话 ID 生成、后端异常；**递归上限后同会话恢复**、模型异常不污染会话、同会话串行 / 跨会话并行、锁用完即删、非本机请求 403 |
 
 前端检查：
 
@@ -315,14 +336,20 @@ cd frontend && npm run build     # 生产构建
 | 并发请求的 print 输出互相串台 | 不替换全局 `sys.stdout`，改为向本次执行的命名空间注入一个写入内存缓冲的 `print` |
 | 多轮对话上下文 | LangGraph `MemorySaver` 按 `thread_id` 持久化消息 |
 | 多轮会话把上一轮的步骤也返回 | 调用前记录已有消息 ID，只处理本轮新增的消息 |
+| 一次请求失败把整个会话弄坏 | 失败后用 `update_state` + `RemoveMessage` 精确回滚本轮新增消息，保留之前的历史 |
+| 死循环 / 慢查询占死服务线程 | 动态代码放独立子进程（超时杀进程组）；SQL 用 `progress handler` 超时中断 |
+| `df.info()` 这类输出捕获不到 | 子进程内统一 `redirect_stdout`，所有输出都回传给 LLM |
 | 前端如何渲染后端生成的图表 | Plotly `fig.to_json()` 序列化 → 前端 `JSON.parse` 后 `Plotly.newPlot` |
 
 ## 已知限制
 
-- **会话只存在内存中**：`MemorySaver` 重启即丢；前端刷新页面会丢失当前 `thread_id`，相当于新会话。
+- **不是安全沙箱**：见上方安全说明，禁止对外部署。
+- **内存上限在 macOS 上不生效**：只有 30 秒超时有效；Linux 上 `setrlimit` 生效。
+- **子进程有启动开销**：每次 Pandas / 图表调用约 0.3 秒（导入 pandas / plotly）。
+- **会话只存在内存中**：`MemorySaver` 重启即丢；前端刷新页面会丢失当前 `thread_id`，相当于新会话；
+  `MemorySaver` 本身没有会话淘汰机制，长期运行会持续占用内存。
 - **数据源固定**：表名、字段、数据库路径写死在提示词和工具里，换数据集需要改代码。
-- **Pandas / 图表执行不是真沙箱**：见上方安全说明。
-- **无流式输出**：`/chat` 会等 Agent 全部跑完才返回，复杂分析需要等待。
+- **无流式输出**：`/chat` 会等 Agent 全部跑完才返回，复杂分析需要等待（前端 120 秒超时）。
 - **一次只渲染一张图表**：一轮里多次调用 `create_chart` 时，后端只保留最后一张。
 - **前端不渲染 Markdown**：Agent 回答里的 `**加粗**`、表格会按纯文本显示。
 - **前后端地址硬编码**：前端请求 `http://localhost:8000`，CORS 仅允许 5173 端口。

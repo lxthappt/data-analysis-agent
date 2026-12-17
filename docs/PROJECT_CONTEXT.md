@@ -13,19 +13,21 @@
 
 | 功能 | 状态 | 实现位置 |
 |---|---|---|
-| SQL 查询工具（只读） | 已实现 | `backend/agent/tools.py::query_sql` |
-| Pandas 分析工具（`exec` 执行） | 已实现 | `tools.py::run_pandas_code` |
-| Plotly 图表工具（返回 JSON） | 已实现 | `tools.py::create_chart` |
+| SQL 查询工具（只读 + 5 秒超时 + 限量拉取） | 已实现 | `backend/agent/tools.py::query_sql` |
+| Pandas 分析工具（子进程执行） | 已实现 | `tools.py::run_pandas_code` + `agent/sandbox.py` |
+| Plotly 图表工具（子进程执行） | 已实现 | `tools.py::create_chart` + `agent/sandbox.py` |
 | LangGraph 单 Agent + 工具循环（最多 15 步） | 已实现 | `backend/agent/agent.py` |
 | 多轮对话记忆（内存） | 已实现 | `agent.py` 的 `MemorySaver` + `thread_id` |
 | 会话 ID 自动生成并回传前端 | 已实现 | `main.py`（缺省时生成 `web-<uuid>`） |
-| 同一会话并发请求串行保护 | 已实现 | `main.py` 的进程内 `threading.Lock` |
+| 同一会话并发请求串行保护（引用计数，用完即删） | 已实现 | `main.py` |
+| 请求失败后回滚本轮消息，会话不被损坏 | 已实现 | `main.py::_rollback_turn` |
+| 仅允许本机访问（非本机 403） | 已实现 | `main.py` 中间件 |
 | `POST /chat`（答案 + 本轮步骤 + 图表 + thread_id） | 已实现 | `backend/main.py` |
 | `GET /health` | 已实现 | `backend/main.py` |
 | 命令行单轮问答 | 已实现 | `backend/chat_cli.py` |
-| Vue 聊天界面（输入 / 消息 / 执行过程 / 图表 / 新会话 / 错误提示） | 已实现 | `frontend/src/` |
+| Vue 聊天界面（输入 / 消息 / 执行过程 / 图表 / 新会话 / 失败重试 / 超时 / 输入法） | 已实现 | `frontend/src/` |
 | 示例数据库生成脚本 | 已实现 | `backend/db/init_db.py` |
-| 后端自动化测试（56 个用例，不依赖真实 API） | 已实现 | `tests/` |
+| 后端自动化测试（80 个用例，不依赖真实 API） | 已实现 | `tests/` |
 
 ## 3. 技术栈与版本（实际安装版本）
 
@@ -49,6 +51,7 @@ backend/
     agent.py         创建 LLM、绑定工具、组装 StateGraph、编译并挂 MemorySaver；导出 agent、run()、make_config()
     prompts.py       SYSTEM_PROMPT：工具说明、orders 表字段、工具选择规则
     tools.py         三个 @tool；DB_PATH 指向 backend/data/ecommerce.db
+    sandbox.py       在独立子进程里执行模型生成的代码（超时、环境变量隔离、数据库副本、输出捕获）
   db/init_db.py      固定随机种子生成 1000 行 orders 表（可重复执行，每次重建）
   data/ecommerce.db  由 init_db.py 生成，.gitignore 忽略
 frontend/
@@ -100,14 +103,11 @@ pytest tests/ -v
 
 ## 8. 当前已知问题
 
-优化前的完整问题清单见 [PROJECT_AUDIT.md](PROJECT_AUDIT.md) 第 8 节。当前状态：
-
-- **P0**：无。
-- **P1（5 项）**：全部已修复并有测试覆盖（历史泄漏、stdout 并发串台、最后一行表达式判定、输出无上限、thread_id 共享）。
-- **P2（7 项）**：全部已处理（SQL 检查统一、异常处理与步数上限、同会话并发保护、测试补充、前端健壮性、图表校验、依赖声明）。
-- **P3（3 项）**：未实施，属可选优化（plotly.js 全量引入、注释缩进、前端地址硬编码）。其中注释缩进问题已顺手整理。
-
-仍然存在的限制见本文件第 9 节与 README 的「已知限制」。
+- 第一轮审查的问题见 [PROJECT_AUDIT.md](PROJECT_AUDIT.md)，第二轮见 [SECOND_REVIEW.md](SECOND_REVIEW.md)，
+  第三轮修复结果见 [THIRD_FIX_REPORT.md](THIRD_FIX_REPORT.md)。
+- 第二轮确认的 P0-1、P1-1、P1-2（SQL）、P1-2（Python）、P2-1、P2-2（锁）、P2-3、P2-4、P2-5、P2-6 均已处理，
+  其中 P0-1 与 P1-2（Python）为**部分处理**（子进程隔离，但不是安全沙箱，macOS 上内存上限不生效）。
+- 仍然存在的限制见本文件第 9 节、第 11 节与 README 的「已知限制」。
 
 ## 9. 尚未完成 / 范围边界
 
@@ -128,14 +128,23 @@ pytest tests/ -v
 
 ## 11. 安全说明（必须如实描述）
 
-- **SQL**：只读保护有效，破坏性语句无法改动数据库（已实测）。
-- **Pandas / 图表工具**使用 `exec` 执行模型生成的代码，**不是安全沙箱**。命名空间只预置 `pd` / `np` / `df` / `px` / `go`，但未禁用 `__builtins__`，代码仍可通过 `__import__` 访问系统。
-- 本项目定位为**本地可信环境**下的个人项目。对外部署前必须改为子进程 / 容器隔离。
+- **SQL**：只读保护有效（只读连接 + authorizer 白名单 + 单语句 + 5 秒超时），破坏性语句无法改动数据库（已实测）。
+- **Pandas / 图表工具**：代码在独立子进程执行（`backend/agent/sandbox.py`），
+  解决了死循环占死线程、跨请求污染全局状态、进程内拿到 API Key、通过 SQLite 连接改库这几类问题，
+  但**仍然不是安全沙箱**：
+  - 代码以同一系统用户运行，可读写本机文件（含 `.env`）、访问网络、再启动进程；
+  - 内存上限依赖 `setrlimit`，**macOS 上不生效**，仅 Linux 有效；
+  - 数据库副本只能防「通过 SQLite 连接写入」，不能防直接文件操作。
+- 服务只允许本机访问：应用层中间件对非本机请求返回 403；启动命令显式使用 `--host 127.0.0.1`。
+- **禁止把当前版本部署为面向不可信用户的公网服务。** 对外部署前必须做真正的隔离
+  （独立进程 + 无密钥环境 + 文件系统隔离 + 资源限制 + 超时）。
 
 ## 12. 当前开发状态
 
-- 后端三个工具、Agent、接口均已修复并通过测试（`pytest tests/ -v` → 56 passed）。
-- 前端已拆分为组件 + API 模块，生产构建通过（`npm run build`）。
-- 已用真实 DeepSeek API 做过端到端手动验证：SQL 分析、图表生成、多轮追问、拒绝删数据请求均正常；
-  也用无头 Chrome 验证了前端渲染图表和后端不可用时的错误提示。**这些属于手动验证，不在自动化测试里。**
-- 尚未实施：P3 优化项、README「后续计划」中的内容。
+- 第三轮修复分支 `fix/data-analysis-agent-review-fixes`（基于 `6fc6026`），尚未合并 `main`。
+- 后端：子进程执行、SQL 限量与超时、失败回滚、锁引用计数、仅本机访问均已实现并有回归测试。
+- 测试：`pytest tests/ -v` → 80 passed；前端 `npm run build` 通过。
+- 手动验证：真实 DeepSeek API 多轮联调、无头 Chrome 验证多行结果显示、失败保留与重试、
+  输入法回车、长度校验；fetch 超时用独立 Node 脚本验证。这些都不在自动化测试里。
+- 尚未实施：P3 项（`/health` 改 async、`ChartView` 的 Promise 捕获、`DB_PATH` 用 `as_uri()`）、
+  `MemorySaver` 会话淘汰（无可靠且安全的方案，已记录为限制）。
