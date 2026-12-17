@@ -262,3 +262,112 @@ def test_non_local_client_is_rejected(fake_llm):
     remote = TestClient(main_module.app, client=("203.0.113.7", 12345))
     assert remote.post("/chat", json={"question": "你好"}).status_code == 403
     assert remote.get("/health").status_code == 403
+
+
+# ---------------------------------------------------------------- 同轮中途崩溃 / 回滚降级 / 图表解析降级
+
+class ToolThenCrash:
+    """第一次调用要求调工具；第二次调用（已经拿到工具结果）抛异常，模拟同一轮中途崩溃。"""
+
+    def __init__(self):
+        self.calls = []
+
+    def invoke(self, messages):
+        self.calls.append(list(messages))
+        if len(self.calls) == 1:
+            return AIMessage(content="", tool_calls=[{
+                "name": "query_sql",
+                "args": {"sql": "SELECT category FROM orders LIMIT 1"},
+                "id": "call-1",
+            }])
+        raise RuntimeError("模型在工具执行后崩溃")
+
+
+def test_llm_crash_after_tool_call_recovers_session(client, fake_llm, monkeypatch):
+    """工具已经执行过、随后同一轮的 LLM 调用崩溃：会话必须回滚且仍可继续使用。"""
+    import agent.agent as agent_module
+
+    # 先建立一轮正常会话，作为「不能被删掉的历史」
+    fake_llm([("text", "第一轮答案")])
+    assert client.post("/chat", json={"question": "问题一", "thread_id": "mid-crash"}).status_code == 200
+    before = _thread_messages("mid-crash")
+
+    crashing = ToolThenCrash()
+    monkeypatch.setattr(agent_module, "llm_with_tools", crashing)
+    failed = client.post("/chat", json={"question": "问题二", "thread_id": "mid-crash"})
+    assert failed.status_code == 500
+    assert "分析过程出错" in failed.json()["detail"]
+
+    # 工具确实执行过：崩溃前的那次模型调用已经收到了 query_sql 的 ToolMessage
+    assert len(crashing.calls) == 2
+    assert any(isinstance(m, ToolMessage) and m.name == "query_sql" for m in crashing.calls[1])
+
+    # 本轮新增的消息（含已执行的工具消息）被清理，之前的历史原样保留，且没有悬空 tool_calls
+    after = _thread_messages("mid-crash")
+    assert [m.id for m in after] == [m.id for m in before]
+    _assert_no_dangling_tool_calls(after)
+
+    # 同一个 thread_id 之后仍然可以正常对话
+    fake_llm([("text", "第三轮答案")])
+    ok = client.post("/chat", json={"question": "问题三", "thread_id": "mid-crash"})
+    assert ok.status_code == 200
+    assert ok.json()["answer"] == "第三轮答案"
+
+
+def test_rollback_failure_adds_new_session_hint(client, fake_llm, monkeypatch):
+    """回滚本身失败时：错误详情要提示用户开新会话，并且不能丢掉原始异常信息。"""
+    import agent.agent as agent_module
+
+    class Boom:
+        def invoke(self, messages):
+            raise RuntimeError("接口挂了")
+
+    fake_llm([("text", "不会用到")])
+    monkeypatch.setattr(agent_module, "llm_with_tools", Boom())
+
+    # 让真实的 _rollback_turn 照常执行，只是底层的 update_state 抛异常 → 回滚失败
+    def broken_update_state(*args, **kwargs):
+        raise RuntimeError("模拟回滚失败")
+
+    monkeypatch.setattr(main_module.agent, "update_state", broken_update_state)
+
+    resp = client.post("/chat", json={"question": "你好", "thread_id": "rb-fail"})
+    assert resp.status_code == 500
+
+    detail = resp.json()["detail"]
+    assert "点击「新会话」重新开始" in detail   # 降级提示
+    assert "分析过程出错" in detail and "接口挂了" in detail   # 原始异常信息没有丢
+
+
+def test_invalid_chart_json_falls_back_to_steps(client, fake_llm, monkeypatch):
+    """图表工具返回非法 JSON 时降级成普通步骤，不应让整个请求失败。"""
+    from agent.tools import create_chart
+
+    original_func = create_chart.func
+    # 内容以 { 开头会进入图表分支，但不是合法 JSON
+    monkeypatch.setattr(create_chart, "func", lambda code: "{这不是合法 JSON")
+
+    fake_llm([
+        ("tool", "create_chart", {"code": "fig = px.bar(df, x='category')"}),
+        ("text", "图表已生成"),
+    ])
+    resp = client.post("/chat", json={"question": "画个图", "thread_id": "bad-json"})
+    assert resp.status_code == 200
+
+    body = resp.json()
+    assert body["answer"] == "图表已生成"
+    assert body["chart"] is None   # 解析失败，不返回图表
+    results = [s for s in body["steps"] if s["type"] == "tool_result" and s["tool"] == "create_chart"]
+    assert len(results) == 1      # 降级成普通步骤
+    assert "这不是合法 JSON" in results[0]["output"]
+
+    # 还原工具后，正常的图表结果仍然走 chart 字段（原有逻辑不受影响）
+    monkeypatch.setattr(create_chart, "func", original_func)
+    fake_llm([
+        ("tool", "create_chart", {"code": "fig = px.bar(df, x='category')"}),
+        ("text", "图表已生成"),
+    ])
+    ok = client.post("/chat", json={"question": "再画一次", "thread_id": "bad-json-ok"})
+    assert ok.status_code == 200
+    assert ok.json()["chart"] is not None
+    assert all(s["type"] != "tool_result" or s["tool"] != "create_chart" for s in ok.json()["steps"])

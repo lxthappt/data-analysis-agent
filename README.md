@@ -82,6 +82,7 @@
 │   ├── agent/
 │   │   ├── agent.py            # LangGraph 状态图组装（LLM ⇄ 工具循环）
 │   │   ├── tools.py            # 三个工具：SQL / Pandas / 图表
+│   │   ├── sandbox.py          # 独立子进程执行模型生成的代码（超时 / 不传密钥 / 数据库副本）
 │   │   └── prompts.py          # 系统提示词（表结构、工具选择规则）
 │   ├── db/
 │   │   └── init_db.py          # 生成示例数据库（1000 行电商订单）
@@ -101,7 +102,9 @@
 ├── docs/
 │   ├── PROJECT_CONTEXT.md      # 项目真实状态、运行方式、已知问题
 │   ├── ARCHITECTURE.md         # 架构与数据流
-│   └── PROJECT_AUDIT.md        # 优化前的审查报告
+│   ├── PROJECT_AUDIT.md        # 优化前的审查报告
+│   ├── SECOND_REVIEW.md        # 第二轮独立审查报告
+│   └── THIRD_FIX_REPORT.md     # 第三轮修复报告
 ├── .env.example                # 环境变量模板
 ├── requirements.txt            # Python 依赖（版本已锁定）
 └── LICENSE
@@ -331,9 +334,9 @@ cd frontend && npm run build     # 生产构建
 | 如何让 LLM 选对工具 | 工具 docstring 写清适用场景 + 系统提示词双重引导 |
 | Text2SQL 准确率低 | 系统提示词注入表结构与字段含义 + 执行报错回传让 LLM 自我修正 |
 | LLM 生成的 SQL 不安全 | 只读连接 + `authorizer` 白名单 + 单语句执行，不依赖字符串前缀判断 |
-| LLM 生成的 Python 代码不可控 | 预置受限命名空间，只给 `pd`/`np`/`df`（不是真沙箱，见安全说明） |
+| LLM 生成的 Python 代码不可控 | 放到独立子进程执行（`sandbox.py`：超时终止、不传 API Key、用数据库副本），仍**不是安全沙箱**，见安全说明 |
 | 判断「最后一行是不是要返回的表达式」 | 用 `ast` 判断最后一条语句是否为表达式节点，兼容 `>=`、多行表达式、结尾是 `for` 循环的代码 |
-| 并发请求的 print 输出互相串台 | 不替换全局 `sys.stdout`，改为向本次执行的命名空间注入一个写入内存缓冲的 `print` |
+| 并发请求的 print 输出互相串台 | 每次执行都在独立子进程里，输出互不干扰，也不会影响服务自身的 stdout |
 | 多轮对话上下文 | LangGraph `MemorySaver` 按 `thread_id` 持久化消息 |
 | 多轮会话把上一轮的步骤也返回 | 调用前记录已有消息 ID，只处理本轮新增的消息 |
 | 一次请求失败把整个会话弄坏 | 失败后用 `update_state` + `RemoveMessage` 精确回滚本轮新增消息，保留之前的历史 |
@@ -360,7 +363,8 @@ cd frontend && npm run build     # 生产构建
 - [ ] 会话持久化：改用 SQLite checkpointer，刷新不丢历史
 - [ ] 流式输出：SSE 推送执行步骤，改善长任务体验
 - [ ] 支持上传 CSV / 接入多个数据源，自动生成 schema
-- [ ] Pandas / 图表代码改为沙箱子进程执行
+- [ ] Pandas / 图表代码进一步隔离为真正的安全沙箱（容器 / 文件系统隔离 + 资源限制）；
+      当前子进程方案只适用于本地可信环境，不可对外部署
 - [ ] 前端按需引入 plotly.js，减小包体积
 - [ ] Docker Compose 一键启动
 
